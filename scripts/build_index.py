@@ -9,14 +9,18 @@ Cách chạy dự kiến:
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Union
 
 import numpy as np
 
-from core.features.fusion import DEFAULT_WEIGHTS, FUSED_DIM, extract_all_features
+from core.errors import CBIRError
+from core.features.fusion import DEFAULT_WEIGHTS, FUSED_DIM, extract_all_features, validate_weights
 from core.image_utils import SUPPORTED_EXTENSIONS, load_and_preprocess_image
 from core.indexing.indexer import FaissIndexer
+
+logger = logging.getLogger(__name__)
 
 
 def build_offline_index(
@@ -37,39 +41,55 @@ def build_offline_index(
         Dictionary thống kê quá trình lập chỉ mục:
         `{"total_indexed": int, "skipped": int, "index_path": str, "metadata_path": str}`.
     """
-    # TODO: Lê Duy Khánh (2351160532) hoàn thiện logic quét đệ quy thư mục,
-    # ghi nhận nhãn từ tên thư mục cha, bỏ qua ảnh lỗi có log cảnh báo,
-    # gọi `indexer.build_index(...)` và `indexer.save_index(...)`.
     dataset_root = Path(dataset_dir)
+    if not dataset_root.exists() or not dataset_root.is_dir():
+        raise CBIRError(f"Không tìm thấy thư mục dữ liệu ảnh: '{dataset_root}'.")
+
+    normalized_weights = validate_weights(weights)
     vectors: List[np.ndarray] = []
     metadata: List[Dict[str, Any]] = []
     skipped = 0
 
-    if dataset_root.exists():
-        image_files = sorted(
-            p for p in dataset_root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    image_files = sorted(
+        p for p in dataset_root.rglob("*") if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    )
+    for img_path in image_files:
+        try:
+            img_rgb = load_and_preprocess_image(img_path, filename=img_path.name)
+            feat_vec = extract_all_features(img_rgb, weights=normalized_weights)
+        except CBIRError as exc:
+            skipped += 1
+            logger.warning("Bỏ qua ảnh '%s': %s", img_path, exc)
+            continue
+
+        if feat_vec.shape != (FUSED_DIM,) or feat_vec.dtype != np.float32:
+            raise CBIRError(
+                f"Đặc trưng của ảnh '{img_path}' phải có shape ({FUSED_DIM},) và dtype float32; "
+                f"nhận được {feat_vec.shape}, {feat_vec.dtype}."
+            )
+        image_id = len(metadata)
+        label = (
+            img_path.parent.name
+            if img_path.parent != dataset_root
+            else img_path.stem.split("_")[-1]
         )
-        for idx, img_path in enumerate(image_files):
-            try:
-                img_rgb = load_and_preprocess_image(img_path, filename=img_path.name)
-                feat_vec = extract_all_features(img_rgb, weights=weights)
-                vectors.append(feat_vec)
-                label = img_path.parent.name if img_path.parent != dataset_root else img_path.stem.split("_")[-1]
-                metadata.append(
-                    {
-                        "image_id": idx,
-                        "image_path": str(img_path),
-                        "label": label,
-                    }
-                )
-            except Exception:
-                skipped += 1
+        vectors.append(feat_vec)
+        metadata.append(
+            {
+                "image_id": image_id,
+                "image_path": str(img_path),
+                "label": label,
+            }
+        )
 
     indexer = FaissIndexer(dimension=FUSED_DIM)
-    if vectors:
-        matrix = np.vstack(vectors).astype(np.float32)
-        indexer.build_index(matrix, metadata)
-        indexer.save_index(index_path, metadata_path)
+    matrix = (
+        np.ascontiguousarray(np.vstack(vectors), dtype=np.float32)
+        if vectors
+        else np.empty((0, FUSED_DIM), dtype=np.float32)
+    )
+    indexer.build_index(matrix, metadata)
+    indexer.save_index(index_path, metadata_path)
 
     return {
         "total_indexed": len(metadata),
@@ -103,4 +123,4 @@ if __name__ == "__main__":
         metadata_path=args.meta_out,
         weights=(args.weights[0], args.weights[1], args.weights[2]),
     )
-    print(f"[OFFLINE INDEX - SKELETON] Hoàn tất: {summary}")
+    print(f"[OFFLINE INDEX] Completed: {summary}")
