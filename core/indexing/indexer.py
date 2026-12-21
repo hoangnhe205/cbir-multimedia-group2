@@ -5,15 +5,53 @@ Phụ trách: Lê Duy Khánh (2351160532) - nhánh `feature/indexing-faiss`.
 
 from __future__ import annotations
 
+import importlib
+import pickle
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 
-from core.errors import IndexDimensionMismatchError, IndexNotFoundError
+from core.errors import CBIRError, IndexDimensionMismatchError, IndexNotFoundError
 from core.features.fusion import FUSED_DIM
 
 DEFAULT_SAMPLE_DIR = Path(__file__).resolve().parents[2] / "data" / "sample_images"
+
+
+def _load_faiss() -> Any:
+    """Nạp FAISS khi cần để UI vẫn mở được nếu chưa cài dependency hoặc chưa có index."""
+    try:
+        return importlib.import_module("faiss")
+    except ImportError as exc:
+        raise CBIRError(
+            "Không thể nạp thư viện FAISS. Hãy cài đặt requirements.txt và kiểm tra môi trường Python."
+        ) from exc
+
+
+def _normalize_metadata(metadata: Any, expected_count: int) -> List[Dict[str, Any]]:
+    if not isinstance(metadata, list) or len(metadata) != expected_count:
+        raise CBIRError(
+            "Metadata không hợp lệ hoặc số phần tử không khớp với số vector trong chỉ mục."
+        )
+
+    normalized: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for row, item in enumerate(metadata):
+        if not isinstance(item, dict) or "image_path" not in item or "label" not in item:
+            raise CBIRError(f"Metadata tại vị trí {row} phải có image_path và label.")
+        normalized_item = dict(item)
+        try:
+            image_id = int(normalized_item.get("image_id", row))
+        except (TypeError, ValueError) as exc:
+            raise CBIRError(f"image_id không hợp lệ tại metadata vị trí {row}.") from exc
+        if image_id in seen_ids:
+            raise CBIRError(f"image_id bị trùng trong metadata: {image_id}.")
+        normalized_item["image_id"] = image_id
+        normalized_item["image_path"] = str(normalized_item["image_path"])
+        normalized_item["label"] = str(normalized_item["label"])
+        normalized.append(normalized_item)
+        seen_ids.add(image_id)
+    return normalized
 
 
 class FaissIndexer:
@@ -30,6 +68,8 @@ class FaissIndexer:
         Args:
             dimension: Số chiều vector đặc trưng (mặc định `FUSED_DIM = 2302`).
         """
+        if dimension <= 0:
+            raise ValueError("dimension phải là số nguyên dương.")
         self.dimension: int = dimension
         self.index: Any = None
         self.metadata: List[Dict[str, Any]] = []
@@ -49,14 +89,29 @@ class FaissIndexer:
         Raises:
             IndexDimensionMismatchError: Nếu số cột của `vectors` khác `self.dimension`.
         """
-        # TODO: Lê Duy Khánh (2351160532) cài đặt khởi tạo `faiss.IndexFlatIP(self.dimension)`
-        # và thêm toàn bộ ma trận vector `np.ascontiguousarray(vectors, dtype=np.float32)` vào index.
         if vectors.ndim != 2 or vectors.shape[1] != self.dimension:
             raise IndexDimensionMismatchError(
                 f"Kỳ vọng ma trận vector (N, {self.dimension}), nhận được {vectors.shape}."
             )
-        self._mock_vectors = np.asarray(vectors, dtype=np.float32)
-        self.metadata = list(metadata)
+        if len(metadata) != vectors.shape[0]:
+            raise IndexDimensionMismatchError(
+                f"Số metadata ({len(metadata)}) không khớp số vector ({vectors.shape[0]})."
+            )
+        if not np.isfinite(vectors).all():
+            raise CBIRError("Ma trận vector chứa giá trị NaN hoặc vô cực.")
+
+        matrix = np.ascontiguousarray(vectors, dtype=np.float32)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        np.divide(matrix, norms, out=matrix, where=norms > 0)
+        normalized_metadata = _normalize_metadata(metadata, matrix.shape[0])
+
+        faiss = _load_faiss()
+        index = faiss.IndexFlatIP(self.dimension)
+        if matrix.shape[0]:
+            index.add(matrix)
+        self.index = index
+        self._mock_vectors = None
+        self.metadata = normalized_metadata
 
     def save_index(
         self,
@@ -69,9 +124,23 @@ class FaissIndexer:
             index_path: Đường dẫn lưu file `.faiss`.
             metadata_path: Đường dẫn lưu file `.pkl`.
         """
-        # TODO: Lê Duy Khánh (2351160532) cài đặt lưu index bằng `faiss.write_index`
-        # và lưu metadata + vector gốc (hoặc dùng index.reconstruct) bằng `pickle.dump`.
-        _ = (Path(index_path), Path(metadata_path))
+        if self.index is None:
+            raise CBIRError("Chưa có chỉ mục để lưu. Hãy gọi build_index() hoặc load_index() trước.")
+
+        index_file = Path(index_path)
+        meta_file = Path(metadata_path)
+        try:
+            index_file.parent.mkdir(parents=True, exist_ok=True)
+            meta_file.parent.mkdir(parents=True, exist_ok=True)
+            faiss = _load_faiss()
+            faiss.write_index(self.index, str(index_file))
+            with meta_file.open("wb") as metadata_file:
+                pickle.dump(self.metadata, metadata_file, protocol=pickle.HIGHEST_PROTOCOL)
+        except (OSError, RuntimeError, pickle.PicklingError) as exc:
+            raise CBIRError(
+                f"Không thể lưu chỉ mục hoặc metadata: {exc}",
+                details={"index_path": str(index_file), "metadata_path": str(meta_file)},
+            ) from exc
 
     def load_index(
         self,
@@ -87,13 +156,34 @@ class FaissIndexer:
         Raises:
             IndexNotFoundError: Nếu file chỉ mục hoặc metadata không tồn tại.
         """
-        # TODO: Lê Duy Khánh (2351160532) cài đặt nạp file bằng `faiss.read_index` và `pickle.load`.
         idx_file = Path(index_path)
         meta_file = Path(metadata_path)
         if not idx_file.exists() or not meta_file.exists():
             raise IndexNotFoundError(
                 f"Không tìm thấy chỉ mục tại '{idx_file}' hoặc metadata tại '{meta_file}'."
             )
+        try:
+            faiss = _load_faiss()
+            index = faiss.read_index(str(idx_file))
+            with meta_file.open("rb") as metadata_file:
+                metadata = pickle.load(metadata_file)
+        except (OSError, RuntimeError, EOFError, pickle.UnpicklingError, ValueError) as exc:
+            raise CBIRError(
+                f"Không thể đọc chỉ mục hoặc metadata: {exc}",
+                details={"index_path": str(idx_file), "metadata_path": str(meta_file)},
+            ) from exc
+
+        if index.d != self.dimension:
+            raise IndexDimensionMismatchError(
+                f"Chỉ mục có {index.d} chiều, không khớp cấu hình ({self.dimension} chiều)."
+            )
+        if index.metric_type != faiss.METRIC_INNER_PRODUCT:
+            raise CBIRError("Chỉ mục FAISS phải sử dụng Inner Product để tính Cosine Similarity.")
+        normalized_metadata = _normalize_metadata(metadata, index.ntotal)
+
+        self.index = index
+        self.metadata = normalized_metadata
+        self._mock_vectors = None
 
     def _ensure_mock_catalog(self) -> None:
         """Nạp danh sách ảnh mẫu từ `data/sample_images/` để khung UI chạy được khi chưa có index thật."""
@@ -130,23 +220,54 @@ class FaissIndexer:
         Raises:
             IndexDimensionMismatchError: Nếu số chiều `query_vector` khác `self.dimension`.
         """
-        # TODO: Lê Duy Khánh (2351160532) cài đặt truy vấn `scores, indices = self.index.search(q, top_k)`
-        # và ánh xạ kết quả sang danh sách dict chuẩn kèm `image_id`, `image_path`, `label`, `score`.
-        q_vec = np.asarray(query_vector, dtype=np.float32).reshape(-1)
-        if q_vec.shape[0] != self.dimension:
+        q_vec = np.asarray(query_vector, dtype=np.float32)
+        if q_vec.ndim != 1 or q_vec.shape[0] != self.dimension:
             raise IndexDimensionMismatchError(
-                f"Vector truy vấn có {q_vec.shape[0]} chiều, không khớp với index ({self.dimension} chiều)."
+                f"Vector truy vấn phải có shape ({self.dimension},), nhận được {q_vec.shape}."
             )
+        if not np.isfinite(q_vec).all():
+            raise CBIRError("Vector truy vấn chứa giá trị NaN hoặc vô cực.")
+        if (
+            not isinstance(top_k, (int, np.integer))
+            or isinstance(top_k, (bool, np.bool_))
+            or top_k <= 0
+        ):
+            raise CBIRError("top_k phải là số nguyên dương.")
+        q_norm = float(np.linalg.norm(q_vec))
+        if q_norm > 0.0:
+            q_vec = q_vec / q_norm
+
+        if self.index is not None:
+            if not self.metadata or self.index.ntotal == 0:
+                return []
+
+            k = min(int(top_k), int(self.index.ntotal))
+            scores, indices = self.index.search(
+                np.ascontiguousarray(q_vec.reshape(1, -1), dtype=np.float32),
+                k,
+            )
+            results: List[Dict[str, Any]] = []
+            for score, row in zip(scores[0], indices[0]):
+                if row < 0:
+                    continue
+                item = self.metadata[int(row)]
+                results.append(
+                    {
+                        "image_id": int(item["image_id"]),
+                        "image_path": str(item["image_path"]),
+                        "label": str(item["label"]),
+                        "score": float(np.clip(score, -1.0, 1.0)),
+                    }
+                )
+            return results
 
         self._ensure_mock_catalog()
         if not self.metadata:
             return []
 
-        k = max(1, min(int(top_k), len(self.metadata)))
-        # Tạo điểm tương đồng giả lập phụ thuộc nhẹ vào query_vector để thấy sự thay đổi sau vòng Rocchio
+        k = min(int(top_k), len(self.metadata))
         seed = int(abs(float(np.sum(q_vec[:16])) * 1000)) % len(self.metadata)
         ordered = self.metadata[seed:] + self.metadata[:seed]
-
         mock_results: List[Dict[str, Any]] = []
         for rank, item in enumerate(ordered[:k]):
             mock_score = round(max(0.10, 0.96 - rank * 0.08), 4)
@@ -169,10 +290,18 @@ class FaissIndexer:
         Returns:
             Vector 1D `np.ndarray` (`np.float32`), shape `(dimension,)`, đã chuẩn hóa L2.
         """
-        # TODO: Lê Duy Khánh (2351160532) cài đặt lấy vector bằng `self.index.reconstruct(int(image_id))`.
+        if self.index is not None:
+            for row, item in enumerate(self.metadata):
+                if int(item["image_id"]) == int(image_id):
+                    return np.asarray(self.index.reconstruct(row), dtype=np.float32)
+            raise IndexNotFoundError(f"Không tìm thấy image_id={image_id} trong chỉ mục.")
+
         if self._mock_vectors is not None and 0 <= image_id < len(self._mock_vectors):
             return self._mock_vectors[image_id]
 
+        self._ensure_mock_catalog()
+        if image_id < 0 or image_id >= len(self.metadata):
+            raise IndexNotFoundError(f"Không tìm thấy image_id={image_id} trong danh mục ảnh mẫu.")
         rng = np.random.default_rng(seed=int(image_id) + 42)
         vec = rng.random(self.dimension, dtype=np.float32)
         norm = float(np.linalg.norm(vec))
@@ -180,6 +309,7 @@ class FaissIndexer:
 
     def get_total_images(self) -> int:
         """Trả về tổng số ảnh hiện có trong chỉ mục."""
-        # TODO: Lê Duy Khánh (2351160532) trả về `int(self.index.ntotal)` khi đã nạp FAISS index thật.
+        if self.index is not None:
+            return int(self.index.ntotal)
         self._ensure_mock_catalog()
         return len(self.metadata)
