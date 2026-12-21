@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CBIR Dataset & Generated FAISS Index
+data/full_dataset/
+data/index/*.faiss
+data/index/*.pkl
+
