@@ -29,13 +29,16 @@ def precision_at_k(
         Giá trị Precision@K trong đoạn `[0.0, 1.0]`.
 
     Raises:
-        EvaluationDataError: Nếu `k <= 0` hoặc `query_label` rỗng.
+        EvaluationDataError: Nếu `k <= 0`, `query_label` rỗng hoặc `retrieved_labels` rỗng.
     """
-    # TODO: Bùi Ngọc Tùng Sơn (2351160546) cài đặt công thức:
-    # Precision@K = (số ảnh có label == query_label trong top K) / K.
-    if k <= 0 or not query_label:
+    if k <= 0 or not query_label or not str(query_label).strip():
         raise EvaluationDataError("Tham số k phải > 0 và nhãn truy vấn không được rỗng.")
-    return 0.65
+    if not retrieved_labels:
+        raise EvaluationDataError("Danh sách nhãn kết quả trả về không được rỗng.")
+
+    top_k = retrieved_labels[:k]
+    relevant_count = sum(1 for label in top_k if label == query_label)
+    return float(relevant_count / k)
 
 
 def recall_at_k(
@@ -56,13 +59,19 @@ def recall_at_k(
         Giá trị Recall@K trong đoạn `[0.0, 1.0]`.
 
     Raises:
-        EvaluationDataError: Nếu `k <= 0`, `total_relevant <= 0`, hoặc `query_label` rỗng.
+        EvaluationDataError: Nếu `k <= 0`, `total_relevant <= 0`, `query_label` rỗng
+            hoặc `retrieved_labels` rỗng.
     """
-    # TODO: Bùi Ngọc Tùng Sơn (2351160546) cài đặt công thức:
-    # Recall@K = (số ảnh đúng trong top K) / total_relevant.
-    if k <= 0 or total_relevant <= 0 or not query_label:
-        raise EvaluationDataError("Tham số k, total_relevant phải > 0 và nhãn truy vấn không rỗng.")
-    return 0.50
+    if k <= 0 or total_relevant <= 0 or not query_label or not str(query_label).strip():
+        raise EvaluationDataError(
+            "Tham số k, total_relevant phải > 0 và nhãn truy vấn không được rỗng."
+        )
+    if not retrieved_labels:
+        raise EvaluationDataError("Danh sách nhãn kết quả trả về không được rỗng.")
+
+    top_k = retrieved_labels[:k]
+    relevant_count = sum(1 for label in top_k if label == query_label)
+    return float(min(1.0, relevant_count / total_relevant))
 
 
 def average_precision(
@@ -79,12 +88,23 @@ def average_precision(
         Giá trị AP trong đoạn `[0.0, 1.0]`.
 
     Raises:
-        EvaluationDataError: Nếu `query_label` rỗng.
+        EvaluationDataError: Nếu `query_label` rỗng hoặc `retrieved_labels` rỗng.
     """
-    # TODO: Bùi Ngọc Tùng Sơn (2351160546) cài đặt công thức Average Precision (AP).
-    if not query_label:
+    if not query_label or not str(query_label).strip():
         raise EvaluationDataError("Nhãn truy vấn không được rỗng khi tính AP.")
-    return 0.70
+    if not retrieved_labels:
+        raise EvaluationDataError("Danh sách nhãn kết quả trả về không được rỗng khi tính AP.")
+
+    relevant_hits = 0
+    precision_sum = 0.0
+    for rank, label in enumerate(retrieved_labels, start=1):
+        if label == query_label:
+            relevant_hits += 1
+            precision_sum += relevant_hits / rank
+
+    if relevant_hits == 0:
+        return 0.0
+    return float(precision_sum / relevant_hits)
 
 
 def mean_average_precision(
@@ -103,12 +123,20 @@ def mean_average_precision(
     Raises:
         EvaluationDataError: Nếu danh sách rỗng hoặc độ dài hai danh sách không khớp.
     """
-    # TODO: Bùi Ngọc Tùng Sơn (2351160546) cài đặt tính trung bình AP trên tất cả truy vấn.
-    if not query_labels or len(all_retrieved_labels) != len(query_labels):
+    if (
+        not query_labels
+        or not all_retrieved_labels
+        or len(all_retrieved_labels) != len(query_labels)
+    ):
         raise EvaluationDataError(
             "Danh sách nhãn truy vấn rỗng hoặc số lượng không khớp với danh sách kết quả."
         )
-    return 0.72
+
+    ap_scores = [
+        average_precision(retrieved, q_label)
+        for retrieved, q_label in zip(all_retrieved_labels, query_labels)
+    ]
+    return float(sum(ap_scores) / len(ap_scores))
 
 
 def evaluate_feedback_rounds(
@@ -126,26 +154,52 @@ def evaluate_feedback_rounds(
     Raises:
         EvaluationDataError: Nếu `rounds_metrics` rỗng.
     """
-    # TODO: Bùi Ngọc Tùng Sơn (2351160546) tùy chỉnh biểu đồ phân tích chi tiết
-    # (thêm chú thích số liệu trên cột/điểm, so sánh cấu hình trọng số đặc trưng, xuất ảnh PNG báo cáo).
     if not rounds_metrics:
         raise EvaluationDataError("Chưa có dữ liệu chỉ số các vòng để vẽ biểu đồ.")
 
     rounds = sorted(rounds_metrics.keys())
+    x_positions = list(range(len(rounds)))
     round_labels = [f"Vòng {r}" for r in rounds]
-    precisions = [rounds_metrics[r].get("precision", 0.0) for r in rounds]
-    recalls = [rounds_metrics[r].get("recall", 0.0) for r in rounds]
-    maps = [rounds_metrics[r].get("map", 0.0) for r in rounds]
+    precisions = [float(rounds_metrics[r].get("precision", 0.0)) for r in rounds]
+    recalls = [float(rounds_metrics[r].get("recall", 0.0)) for r in rounds]
+    maps = [float(rounds_metrics[r].get("map", 0.0)) for r in rounds]
 
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(round_labels, precisions, marker="o", label="Precision@K (Mock)")
-    ax.plot(round_labels, recalls, marker="s", label="Recall@K (Mock)")
-    ax.plot(round_labels, maps, marker="^", label="mAP (Mock)")
-    ax.set_ylim(0.0, 1.05)
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+    series = [
+        ("Precision@K", precisions, "o", "#1f77b4", (0, 8)),
+        ("Recall@K", recalls, "s", "#ff7f0e", (0, -14)),
+        ("mAP", maps, "^", "#2ca02c", (0, 8)),
+    ]
+
+    for label, values, marker, color, offset in series:
+        ax.plot(
+            x_positions,
+            values,
+            marker=marker,
+            linewidth=2.0,
+            markersize=7,
+            color=color,
+            label=label,
+        )
+        for x, y in zip(x_positions, values):
+            ax.annotate(
+                f"{y:.2f}",
+                (x, y),
+                textcoords="offset points",
+                xytext=offset,
+                ha="center",
+                fontsize=8.5,
+                color=color,
+                fontweight="bold",
+            )
+
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(round_labels)
+    ax.set_ylim(0.0, 1.12)
     ax.set_xlabel("Vòng phản hồi tương tác (Rocchio)")
     ax.set_ylabel("Giá trị chỉ số")
-    ax.set_title("Hiệu năng truy vấn qua các vòng Relevance Feedback (Dữ liệu mô phỏng)")
+    ax.set_title("Hiệu năng truy vấn qua các vòng Relevance Feedback (Rocchio)")
     ax.grid(True, linestyle="--", alpha=0.5)
-    ax.legend()
+    ax.legend(loc="best", frameon=True)
     fig.tight_layout()
     return fig
