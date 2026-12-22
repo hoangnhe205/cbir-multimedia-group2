@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from typing import Tuple
 
+import cv2
 import numpy as np
 
 from core.errors import FeatureExtractionError
+from core.image_utils import l2_normalize
 
 COLOR_DIM: int = 512
 
@@ -31,11 +33,15 @@ def extract_hsv_histogram(
     Raises:
         FeatureExtractionError: Nếu ảnh đầu vào không đúng định dạng RGB 3 kênh.
     """
-    # TODO: Dương Quỳnh Trang (2351160559) cài đặt thuật toán chuyển RGB -> HSV (OpenCV),
-    # tính cv2.calcHist cho 3 kênh (H, S, V), trải phẳng (flatten) và chuẩn hóa L2.
-    if image_rgb is None or getattr(image_rgb, "ndim", 0) != 3:
-        raise FeatureExtractionError("Ảnh đầu vào cho HSV Histogram phải có 3 chiều (H, W, 3).")
+    if (
+        image_rgb is None
+        or not isinstance(image_rgb, np.ndarray)
+        or image_rgb.ndim != 3
+        or image_rgb.shape[2] != 3
+    ):
+        raise FeatureExtractionError("Ảnh đầu vào cho HSV Histogram phải có dạng (H, W, 3).")
 
-    dim = int(bins[0] * bins[1] * bins[2])
-    mock_vec = np.full(dim, 1.0 / np.sqrt(dim), dtype=np.float32)
-    return mock_vec
+    img_u8 = image_rgb if image_rgb.dtype == np.uint8 else image_rgb.astype(np.uint8)
+    hsv = cv2.cvtColor(img_u8, cv2.COLOR_RGB2HSV)
+    hist = cv2.calcHist([hsv], [0, 1, 2], None, list(bins), [0, 180, 0, 256, 0, 256])
+    return l2_normalize(hist.flatten())
