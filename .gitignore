@@ -226,4 +226,5 @@ __marimo__/
 data/full_dataset/
 data/index/*.faiss
 data/index/*.pkl
+data/index/*.npy
 

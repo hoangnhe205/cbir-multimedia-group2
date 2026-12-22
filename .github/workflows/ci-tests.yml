@@ -22,7 +22,7 @@ jobs:
           - name: "3. Son (Rocchio + Evaluation)"
             file: "tests/test_son_rocchio_eval.py"
           - name: "4. Khanh (FAISS Indexing)"
-            file: "tests/test_khanh_indexing.py"
+            file: "tests/test_khanh_indexing.py tests/test_faiss_indexing.py"
           - name: "5. UI (AC03)"
             file: "tests/test_ui_ac03.py"
 
