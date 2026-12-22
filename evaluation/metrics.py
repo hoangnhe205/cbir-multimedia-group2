@@ -18,7 +18,7 @@ def precision_at_k(
     query_label: str,
     k: int,
 ) -> float:
-    """Tính độ chính xác tại Top-K (Precision@K).
+    """Tính Độ chính xác tại Top-K — Precision@K (Slide 5, trang 26–28: |P ∩ R| / |R|).
 
     Args:
         retrieved_labels: Danh sách nhãn của các ảnh trả về theo thứ tự xếp hạng.
@@ -36,6 +36,7 @@ def precision_at_k(
     if not retrieved_labels:
         raise EvaluationDataError("Danh sách nhãn kết quả trả về không được rỗng.")
 
+    # Đếm số ảnh đúng nhãn trong Top-K (|P ∩ R|), rồi chia cho K (|R|)
     top_k = retrieved_labels[:k]
     relevant_count = sum(1 for label in top_k if label == query_label)
     return float(relevant_count / k)
@@ -47,7 +48,7 @@ def recall_at_k(
     total_relevant: int,
     k: int,
 ) -> float:
-    """Tính độ bao phủ tại Top-K (Recall@K).
+    """Tính Độ trung thực tại Top-K — Recall@K (Slide 5, trang 26–28: |P ∩ R| / |P|).
 
     Args:
         retrieved_labels: Danh sách nhãn của các ảnh trả về theo thứ tự xếp hạng.
@@ -69,6 +70,7 @@ def recall_at_k(
     if not retrieved_labels:
         raise EvaluationDataError("Danh sách nhãn kết quả trả về không được rỗng.")
 
+    # Đếm số ảnh đúng nhãn trong Top-K (|P ∩ R|), rồi chia cho tổng ảnh đúng trong kho (|P|)
     top_k = retrieved_labels[:k]
     relevant_count = sum(1 for label in top_k if label == query_label)
     return float(min(1.0, relevant_count / total_relevant))
