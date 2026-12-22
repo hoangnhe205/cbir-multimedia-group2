@@ -1,13 +1,12 @@
-"""Module trích xuất đặc trưng hình dạng bằng Histogram of Oriented Gradients (HOG).
-
-Phụ trách: Triệu Thị Tuyết Mai (2351160535) - nhánh `feature/texture-shape-fusion`.
-"""
+"""Trích xuất đặc trưng hình dạng bằng Histogram of Oriented Gradients (HOG)."""
 
 from __future__ import annotations
 
 from typing import Tuple
 
 import numpy as np
+from skimage.color import rgb2gray
+from skimage.feature import hog
 
 from core.errors import FeatureExtractionError
 
@@ -20,28 +19,55 @@ def extract_hog_features(
     pixels_per_cell: Tuple[int, int] = (32, 32),
     cells_per_block: Tuple[int, int] = (2, 2),
 ) -> np.ndarray:
-    """Trích xuất vector đặc trưng hình dạng (Shape) sử dụng HOG.
+    """Trả về vector HOG L2; với ảnh 256x256 và tham số mặc định có 1764 chiều."""
+    if (
+        image_rgb is None
+        or not isinstance(image_rgb, np.ndarray)
+        or image_rgb.ndim != 3
+        or image_rgb.shape[2] != 3
+        or image_rgb.shape[0] < 3
+        or image_rgb.shape[1] < 3
+    ):
+        raise FeatureExtractionError(
+            "Ảnh đầu vào cho HOG phải có shape (H, W, 3) và kích thước hợp lệ."
+        )
+    if not np.issubdtype(image_rgb.dtype, np.number) or not np.all(np.isfinite(image_rgb)):
+        raise FeatureExtractionError("Ảnh đầu vào cho HOG chứa dữ liệu không hợp lệ.")
+    if (
+        isinstance(orientations, bool)
+        or not isinstance(orientations, (int, np.integer))
+        or orientations <= 0
+    ):
+        raise FeatureExtractionError("orientations của HOG phải là số nguyên dương.")
 
-    Với ảnh chuẩn 256x256, `pixels_per_cell=(32, 32)`, `cells_per_block=(2, 2)`,
-    `orientations=9` => số chiều chuẩn là 7 * 7 * 2 * 2 * 9 = 1764.
-
-    Args:
-        image_rgb: Mảng ảnh RGB đầu vào, shape `(256, 256, 3)`, dtype `uint8`.
-        orientations: Số hướng gradient, mặc định 9.
-        pixels_per_cell: Kích thước mỗi ô (pixels), mặc định `(32, 32)`.
-        cells_per_block: Số ô trong mỗi khối chuẩn hóa, mặc định `(2, 2)`.
-
-    Returns:
-        Vector đặc trưng hình dạng 1D kiểu `np.ndarray` (`np.float32`),
-        shape `(1764,)` với tham số mặc định, đã chuẩn hóa L2.
-
-    Raises:
-        FeatureExtractionError: Nếu ảnh đầu vào không hợp lệ.
-    """
-    # TODO: Triệu Thị Tuyết Mai (2351160535) cài đặt thuật toán chuyển grayscale,
-    # gọi skimage.feature.hog(..., block_norm="L2-Hys", feature_vector=True) và chuẩn hóa L2.
-    if image_rgb is None or getattr(image_rgb, "ndim", 0) != 3:
-        raise FeatureExtractionError("Ảnh đầu vào cho HOG phải có 3 chiều (H, W, 3).")
-
-    mock_vec = np.full(SHAPE_DIM, 1.0 / np.sqrt(SHAPE_DIM), dtype=np.float32)
-    return mock_vec
+    try:
+        raw_ppc = tuple(pixels_per_cell)
+        raw_cpb = tuple(cells_per_block)
+        if len(raw_ppc) != 2 or len(raw_cpb) != 2:
+            raise ValueError("Tham số cell/block phải gồm đúng hai giá trị.")
+        ppc = tuple(int(v) for v in raw_ppc)
+        cpb = tuple(int(v) for v in raw_cpb)
+        if any(float(raw) != converted for raw, converted in zip(raw_ppc + raw_cpb, ppc + cpb)):
+            raise ValueError("Tham số cell/block phải là số nguyên.")
+        if any(v <= 0 for v in ppc + cpb):
+            raise ValueError("Tham số cell/block phải là số nguyên dương.")
+        gray = rgb2gray(image_rgb)
+        vec = hog(
+            gray,
+            orientations=int(orientations),
+            pixels_per_cell=ppc,
+            cells_per_block=cpb,
+            block_norm="L2-Hys",
+            feature_vector=True,
+        )
+        vec = np.asarray(vec, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or not np.all(np.isfinite(vec)) or not np.isfinite(norm):
+            raise ValueError("Vector HOG rỗng hoặc không hữu hạn.")
+        if norm > 0:
+            vec = vec / norm
+        return vec.astype(np.float32)
+    except FeatureExtractionError:
+        raise
+    except Exception as exc:
+        raise FeatureExtractionError("Không thể trích xuất đặc trưng HOG.") from exc
