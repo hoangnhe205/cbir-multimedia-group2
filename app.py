@@ -1,7 +1,7 @@
 """Tầng Giao diện (UI) Streamlit cho hệ thống CBIR đa đặc trưng kết hợp Relevance Feedback.
 
 Đồ án môn Đa phương tiện - Nhóm 2 (65HTTT).
-Phụ trách: Nguyễn Việt Hoàng (2351160522 - Trưởng nhóm) - nhánh `feature/ui-integration`.
+Phụ trách: Nguyễn Việt Hoàng (2351160522 - Trưởng nhóm) - nhánh `feat/v2-ui-explainable`.
 
 Chạy ứng dụng:
     streamlit run app.py
@@ -9,19 +9,33 @@ Chạy ứng dụng:
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import importlib
+import inspect
+import io
 import random
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import streamlit as st
+from PIL import Image
+from skimage import exposure
+from skimage.feature import hog, local_binary_pattern
 
 from core.errors import CBIRError, InvalidFeedbackError
+from core.features import color as color_module
+from core.features import shape as shape_module
+from core.features import texture as texture_module
 from core.features.fusion import DEFAULT_WEIGHTS, FUSED_DIM, extract_all_features, validate_weights
+from core.feedback import rocchio as rocchio_module
 from core.feedback.rocchio import rocchio_update
 from core.image_utils import SUPPORTED_EXTENSIONS, load_and_preprocess_image
+from core.indexing import indexer as indexer_module
 from core.indexing.indexer import FaissIndexer
 from evaluation.metrics import (
     average_precision,
@@ -34,8 +48,24 @@ from evaluation.metrics import (
 PROJECT_ROOT = Path(__file__).resolve().parent
 SAMPLE_IMAGES_DIR = PROJECT_ROOT / "data" / "sample_images"
 FULL_DATASET_DIR = PROJECT_ROOT / "data" / "full_dataset"
-INDEX_FILE = PROJECT_ROOT / "data" / "index" / "cbir.faiss"
-METADATA_FILE = PROJECT_ROOT / "data" / "index" / "metadata.pkl"
+INDEX_DIR = PROJECT_ROOT / "data" / "index"
+INDEX_FILE = INDEX_DIR / "cbir.faiss"
+METADATA_FILE = INDEX_DIR / "metadata.pkl"
+LATE_FUSION_INDEX_FILES: Dict[str, Path] = {
+    "hsv": INDEX_DIR / "cbir_hsv.faiss",
+    "lbp": INDEX_DIR / "cbir_lbp.faiss",
+    "hog": INDEX_DIR / "cbir_hog.faiss",
+}
+CLIP_INDEX_FILE = INDEX_DIR / "cbir_clip.faiss"
+
+SEARCH_MODE_EARLY_FUSION = "Thủ công (Early Fusion - v1.0)"
+SEARCH_MODE_LATE_FUSION = "Dynamic Late Fusion (v2.0)"
+SEARCH_MODE_CLIP = "CLIP Text-to-Image (v2.0)"
+SEARCH_MODES: Tuple[str, ...] = (
+    SEARCH_MODE_EARLY_FUSION,
+    SEARCH_MODE_LATE_FUSION,
+    SEARCH_MODE_CLIP,
+)
 
 NFR01_SEARCH_LIMIT_MS: float = 1000.0  # NFR01: Tìm kiếm online < 1.0s
 NFR01_ROCCHIO_LIMIT_MS: float = 500.0  # NFR01: Cập nhật Rocchio < 0.5s
@@ -46,6 +76,437 @@ def _format_duration(elapsed_ms: float) -> str:
     if elapsed_ms < 1000.0:
         return f"{elapsed_ms:.2f} ms"
     return f"{elapsed_ms / 1000.0:.3f} s"
+
+
+def _figure_to_png_bytes(fig: plt.Figure, dpi: int = 150) -> bytes:
+    """Chuyển đổi đối tượng `matplotlib.figure.Figure` sang dữ liệu ảnh PNG dạng bytes."""
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _round_history_to_csv_bytes(table_rows: List[Dict[str, Any]]) -> bytes:
+    """Xuất bảng lịch sử tiến triển các vòng sang bytes CSV (UTF-8 with BOM cho Excel)."""
+    if not table_rows:
+        return b""
+    buf = io.StringIO()
+    fieldnames = list(table_rows[0].keys())
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(table_rows)
+    return buf.getvalue().encode("utf-8-sig")
+
+
+def build_rank_map(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Tạo ánh xạ `str(image_id) -> thứ hạng 1-based` cho danh sách kết quả hiện tại."""
+    rank_map: Dict[str, int] = {}
+    for rank, item in enumerate(results, start=1):
+        key = str(item.get("image_id", item.get("image_path", rank)))
+        rank_map[key] = rank
+    return rank_map
+
+
+def compute_rank_delta(
+    image_id: Any,
+    current_rank: int,
+    prev_rank_map: Dict[str, int],
+) -> Dict[str, Any]:
+    """Tính chênh lệch thứ hạng (1-based) so với vòng ngay trước đó.
+
+    Quy ước:
+        - Tăng hạng (prev_rank > current_rank): `▲ +X` (màu xanh lá)
+        - Giảm hạng (prev_rank < current_rank): `▼ -X` (màu đỏ)
+        - Giữ nguyên (prev_rank == current_rank): `= 0` (màu xám)
+        - Mới lọt vào Top-K (không có trong `prev_rank_map`): `Mới` (màu xanh dương)
+    """
+    key = str(image_id)
+    if key not in prev_rank_map:
+        return {
+            "status": "new",
+            "delta": None,
+            "label": "Mới",
+            "color": "#1565C0",
+            "bg": "#E3F2FD",
+        }
+
+    prev_rank = int(prev_rank_map[key])
+    delta = prev_rank - int(current_rank)
+    if delta > 0:
+        return {
+            "status": "up",
+            "delta": delta,
+            "label": f"▲ +{delta}",
+            "color": "#1B5E20",
+            "bg": "#E8F5E9",
+        }
+    if delta < 0:
+        return {
+            "status": "down",
+            "delta": delta,
+            "label": f"▼ {delta}",
+            "color": "#B71C1C",
+            "bg": "#FFEBEE",
+        }
+    return {
+        "status": "same",
+        "delta": 0,
+        "label": "= 0",
+        "color": "#424242",
+        "bg": "#EEEEEE",
+    }
+
+
+def format_rank_delta_badge_html(badge: Dict[str, Any]) -> str:
+    """Tạo thẻ HTML huy hiệu nhỏ gọn hiển thị biến động thứ hạng Rocchio."""
+    return (
+        f'<span style="display:inline-block;padding:1px 7px;border-radius:10px;'
+        f'font-size:0.82em;font-weight:600;color:{badge["color"]};'
+        f'background-color:{badge["bg"]};margin-left:4px;">{badge["label"]}</span>'
+    )
+
+
+def _normalize_visual_output(vis_obj: Any) -> Any:
+    """Chuẩn hóa đối tượng trực quan hóa từ module v2.0 về định dạng `st.image` hiển thị được."""
+    if isinstance(vis_obj, plt.Figure):
+        png_bytes = _figure_to_png_bytes(vis_obj, dpi=120)
+        plt.close(vis_obj)
+        return png_bytes
+    if isinstance(vis_obj, (bytes, bytearray)):
+        return bytes(vis_obj)
+    if isinstance(vis_obj, Image.Image):
+        return vis_obj
+    if isinstance(vis_obj, np.ndarray):
+        arr = vis_obj
+        if arr.dtype != np.uint8:
+            arr_f = np.asarray(arr, dtype=np.float32)
+            a_min = float(np.nanmin(arr_f)) if arr_f.size else 0.0
+            a_max = float(np.nanmax(arr_f)) if arr_f.size else 0.0
+            if a_max <= 1.0 and a_min >= 0.0:
+                arr = np.clip(arr_f * 255.0, 0, 255).astype(np.uint8)
+            elif a_max > a_min:
+                arr = np.clip((arr_f - a_min) / (a_max - a_min) * 255.0, 0, 255).astype(np.uint8)
+            else:
+                arr = np.zeros_like(arr_f, dtype=np.uint8)
+        return arr
+    raise TypeError(f"Định dạng ảnh trực quan không được hỗ trợ: {type(vis_obj).__name__}")
+
+
+def _fallback_visualize_hsv(image_rgb: np.ndarray) -> bytes:
+    """Fallback nội bộ: vẽ biểu đồ phân bố 3 kênh màu H, S, V của ảnh truy vấn."""
+    img_u8 = image_rgb if image_rgb.dtype == np.uint8 else np.clip(image_rgb, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(img_u8, cv2.COLOR_RGB2HSV)
+    hist_h = cv2.calcHist([hsv], [0], None, [36], [0, 180]).flatten()
+    hist_s = cv2.calcHist([hsv], [1], None, [32], [0, 256]).flatten()
+    hist_v = cv2.calcHist([hsv], [2], None, [32], [0, 256]).flatten()
+
+    for hist in (hist_h, hist_s, hist_v):
+        total = float(np.sum(hist))
+        if total > 0:
+            hist /= total
+
+    fig, ax = plt.subplots(figsize=(4.2, 3.0))
+    ax.plot(np.linspace(0, 1, len(hist_h)), hist_h, color="#e53935", linewidth=1.8, label="Hue (H)")
+    ax.plot(np.linspace(0, 1, len(hist_s)), hist_s, color="#43a047", linewidth=1.8, label="Sat (S)")
+    ax.plot(np.linspace(0, 1, len(hist_v)), hist_v, color="#1e88e5", linewidth=1.8, label="Val (V)")
+    ax.fill_between(np.linspace(0, 1, len(hist_h)), hist_h, color="#e53935", alpha=0.12)
+    ax.set_title("Phân bố kênh màu HSV", fontsize=10)
+    ax.set_xlabel("Dải giá trị chuẩn hóa [0..1]", fontsize=8.5)
+    ax.set_ylabel("Tỷ lệ điểm ảnh", fontsize=8.5)
+    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.legend(fontsize=8, loc="upper right")
+    fig.tight_layout()
+    png_bytes = _figure_to_png_bytes(fig, dpi=120)
+    plt.close(fig)
+    return png_bytes
+
+
+def _fallback_visualize_lbp(image_rgb: np.ndarray) -> np.ndarray:
+    """Fallback nội bộ: tạo bản đồ kết cấu Uniform LBP (P=24, R=3) với bảng màu Viridis."""
+    img_u8 = image_rgb if image_rgb.dtype == np.uint8 else np.clip(image_rgb, 0, 255).astype(np.uint8)
+    gray_u8 = cv2.cvtColor(img_u8, cv2.COLOR_RGB2GRAY)
+    lbp_map = local_binary_pattern(gray_u8, P=24, R=3, method="uniform")
+    max_val = float(np.max(lbp_map))
+    if max_val > 0.0:
+        norm_u8 = np.clip((lbp_map / max_val) * 255.0, 0, 255).astype(np.uint8)
+    else:
+        norm_u8 = np.zeros_like(gray_u8, dtype=np.uint8)
+    colored_bgr = cv2.applyColorMap(norm_u8, cv2.COLORMAP_VIRIDIS)
+    return cv2.cvtColor(colored_bgr, cv2.COLOR_BGR2RGB)
+
+
+def _fallback_visualize_hog(image_rgb: np.ndarray) -> np.ndarray:
+    """Fallback nội bộ: tạo bản đồ hướng gradient HOG tương thích chuẩn 256x256."""
+    img_u8 = image_rgb if image_rgb.dtype == np.uint8 else np.clip(image_rgb, 0, 255).astype(np.uint8)
+    gray = cv2.cvtColor(img_u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    _, hog_img = hog(
+        gray,
+        orientations=9,
+        pixels_per_cell=(16, 16),
+        cells_per_block=(2, 2),
+        block_norm="L2-Hys",
+        visualize=True,
+    )
+    hog_max = float(np.max(hog_img))
+    if hog_max > 0.0:
+        rescaled = exposure.rescale_intensity(hog_img, in_range=(0.0, hog_max), out_range=(0, 255))
+        return np.clip(rescaled, 0, 255).astype(np.uint8)
+    return np.zeros(gray.shape, dtype=np.uint8)
+
+
+def generate_explainable_visuals(image_rgb: np.ndarray) -> Dict[str, Dict[str, Any]]:
+    """Sinh 3 ảnh trực quan hóa (HSV, LBP, HOG) ưu tiên gọi hàm v2.0 từ `core.features.*`.
+
+    Nếu hàm của module đặc trưng v2.0 chưa được merge, tự động fallback sang bản xem trước UI.
+    """
+    specs = (
+        ("hsv", color_module, "visualize_hsv_histogram", _fallback_visualize_hsv),
+        ("lbp", texture_module, "visualize_lbp", _fallback_visualize_lbp),
+        ("hog", shape_module, "visualize_hog", _fallback_visualize_hog),
+    )
+    outputs: Dict[str, Dict[str, Any]] = {}
+    for key, mod, fn_name, fallback_fn in specs:
+        module_fn = getattr(mod, fn_name, None)
+        if callable(module_fn):
+            try:
+                vis_raw = module_fn(image_rgb)
+                outputs[key] = {
+                    "image": _normalize_visual_output(vis_raw),
+                    "is_fallback": False,
+                }
+                continue
+            except Exception:
+                pass
+        outputs[key] = {
+            "image": fallback_fn(image_rgb),
+            "is_fallback": True,
+        }
+    return outputs
+
+
+def check_late_fusion_availability(
+    index_files: Optional[Dict[str, Path]] = None,
+    metadata_file: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[Any]]:
+    """Kiểm tra động `LateFusionIndexer` và 3 file `.faiss` riêng (HSV, LBP, HOG)."""
+    late_cls = getattr(indexer_module, "LateFusionIndexer", None)
+    files = index_files or LATE_FUSION_INDEX_FILES
+    meta_path = metadata_file or METADATA_FILE
+
+    missing_files = [path.name for path in files.values() if not path.exists()]
+    if late_cls is None:
+        return (
+            False,
+            "Chế độ **Dynamic Late Fusion (v2.0)** chưa sẵn sàng vì lớp `LateFusionIndexer` "
+            "trong `core/indexing/indexer.py` chưa được merge từ nhánh `feat/v2-late-fusion-ann`. "
+            "Vui lòng chuyển về chế độ **Thủ công (Early Fusion - v1.0)** hoặc hoàn tất merge.",
+            None,
+        )
+    if missing_files or not meta_path.exists():
+        missing_all = list(missing_files)
+        if not meta_path.exists():
+            missing_all.append(meta_path.name)
+        missing_str = ", ".join(f"`{name}`" for name in missing_all)
+        return (
+            False,
+            f"Đã phát hiện `LateFusionIndexer` nhưng thiếu file chỉ mục trong `data/index/`: {missing_str}. "
+            "Hãy chạy `python -m scripts.build_index` với tùy chọn Late Fusion để tạo đủ 3 file "
+            "`cbir_hsv.faiss`, `cbir_lbp.faiss`, `cbir_hog.faiss`.",
+            None,
+        )
+    return True, "Sẵn sàng tìm kiếm **Dynamic Late Fusion (v2.0)** thời gian thực.", late_cls
+
+
+def check_clip_availability(
+    clip_index_file: Optional[Path] = None,
+    metadata_file: Optional[Path] = None,
+) -> Tuple[bool, str, Optional[Any]]:
+    """Kiểm tra động `core.features.deep.is_clip_available()` và `data/index/cbir_clip.faiss`."""
+    clip_path = clip_index_file or CLIP_INDEX_FILE
+    meta_path = metadata_file or METADATA_FILE
+
+    try:
+        deep_mod = importlib.import_module("core.features.deep")
+    except Exception:
+        return (
+            False,
+            "Chế độ **CLIP Text-to-Image (v2.0)** chưa khả dụng vì chưa có module `core/features/deep.py`. "
+            "Hãy cài đặt `pip install -r requirements-dl.txt`, merge nhánh `feat/v2-deep-clip` "
+            "và build file `data/index/cbir_clip.faiss`.",
+            None,
+        )
+
+    is_avail_fn = getattr(deep_mod, "is_clip_available", None)
+    try:
+        clip_ready = bool(is_avail_fn()) if callable(is_avail_fn) else False
+    except Exception:
+        clip_ready = False
+
+    if not clip_ready:
+        return (
+            False,
+            "Thư viện Deep Learning cho **CLIP** chưa được cài đặt trên môi trường hiện tại. "
+            "Vui lòng chạy `pip install -r requirements-dl.txt` và build `data/index/cbir_clip.faiss`.",
+            None,
+        )
+
+    if not clip_path.exists() or not meta_path.exists():
+        return (
+            False,
+            "CLIP đã sẵn sàng nhưng chưa tìm thấy file chỉ mục `data/index/cbir_clip.faiss` "
+            "(hoặc `data/index/metadata.pkl`). Vui lòng chạy script lập chỉ mục CLIP để tạo `cbir_clip.faiss`.",
+            None,
+        )
+
+    return True, "Sẵn sàng tìm kiếm ngữ nghĩa **CLIP Text-to-Image (v2.0)**.", deep_mod
+
+
+def _run_late_fusion_search(
+    late_cls: Any,
+    img_rgb: np.ndarray,
+    weights_raw: Tuple[float, float, float],
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """Thực thi tìm kiếm Dynamic Late Fusion khi module v2.0 và 3 file chỉ mục đã sẵn sàng."""
+    norm_weights = validate_weights(weights_raw)
+    hsv_vec = color_module.extract_hsv_histogram(img_rgb)
+    lbp_vec = texture_module.extract_lbp_features(img_rgb)
+    hog_vec = shape_module.extract_hog_features(img_rgb)
+
+    late_indexer = st.session_state.get("late_fusion_indexer")
+    if late_indexer is None:
+        late_indexer = late_cls()
+        if hasattr(late_indexer, "load_indexes"):
+            late_indexer.load_indexes(
+                hsv_index_path=LATE_FUSION_INDEX_FILES["hsv"],
+                lbp_index_path=LATE_FUSION_INDEX_FILES["lbp"],
+                hog_index_path=LATE_FUSION_INDEX_FILES["hog"],
+                metadata_path=METADATA_FILE,
+            )
+        elif hasattr(late_indexer, "load_index"):
+            late_indexer.load_index(INDEX_DIR, METADATA_FILE)
+        st.session_state["late_fusion_indexer"] = late_indexer
+
+    search_fn = getattr(late_indexer, "search")
+    sig = inspect.signature(search_fn)
+    params = sig.parameters
+    if "query_vectors" in params:
+        return search_fn(
+            query_vectors={"hsv": hsv_vec, "lbp": lbp_vec, "hog": hog_vec},
+            weights=norm_weights,
+            top_k=top_k,
+        )
+    return search_fn(hsv_vec, lbp_vec, hog_vec, weights=norm_weights, top_k=top_k)
+
+
+def _run_clip_search(
+    deep_mod: Any,
+    text_query: str,
+    image_bytes: Optional[bytes],
+    filename: Optional[str],
+    top_k: int,
+) -> Tuple[np.ndarray, List[Dict[str, Any]], str]:
+    """Thực thi tìm kiếm CLIP theo mô tả văn bản hoặc ảnh truy vấn."""
+    cleaned_text = text_query.strip()
+    query_vec: Optional[np.ndarray] = None
+    action_label = ""
+
+    if cleaned_text:
+        text_fn = (
+            getattr(deep_mod, "extract_clip_text_features", None)
+            or getattr(deep_mod, "encode_text", None)
+            or getattr(deep_mod, "extract_text_features", None)
+        )
+        if not callable(text_fn):
+            raise CBIRError("Module `core.features.deep` chưa cung cấp hàm mã hóa văn bản CLIP.")
+        query_vec = np.asarray(text_fn(cleaned_text), dtype=np.float32).reshape(-1)
+        action_label = f"CLIP Text-to-Image: '{cleaned_text}'"
+    elif image_bytes is not None:
+        img_fn = (
+            getattr(deep_mod, "extract_clip_image_features", None)
+            or getattr(deep_mod, "encode_image", None)
+            or getattr(deep_mod, "extract_image_features", None)
+        )
+        if not callable(img_fn):
+            raise CBIRError("Module `core.features.deep` chưa cung cấp hàm mã hóa ảnh CLIP.")
+        img_rgb = load_and_preprocess_image(image_bytes, filename=filename)
+        query_vec = np.asarray(img_fn(img_rgb), dtype=np.float32).reshape(-1)
+        action_label = "CLIP Image-to-Image (Vòng 0)"
+    else:
+        raise CBIRError("Vui lòng nhập mô tả văn bản hoặc chọn ảnh truy vấn cho chế độ CLIP.")
+
+    clip_indexer: Optional[FaissIndexer] = st.session_state.get("clip_indexer")
+    if clip_indexer is None or clip_indexer.dimension != int(query_vec.shape[0]):
+        clip_indexer = FaissIndexer(dimension=int(query_vec.shape[0]))
+        clip_indexer.load_index(CLIP_INDEX_FILE, METADATA_FILE)
+        st.session_state["clip_indexer"] = clip_indexer
+
+    results = clip_indexer.search(query_vec, top_k=top_k)
+    return query_vec, results, action_label
+
+
+def run_pseudo_relevance_feedback(
+    query_vector: np.ndarray,
+    results: List[Dict[str, Any]],
+    indexer: FaissIndexer,
+    top_m: int = 3,
+    rocchio_params: Tuple[float, float, float] = (1.0, 0.75, 0.15),
+) -> Tuple[np.ndarray, int, bool]:
+    """Chạy Pseudo-Relevance Feedback (PRF) với Top-M ảnh đầu tiên làm Relevant.
+
+    Ưu tiên gọi `core.feedback.rocchio.pseudo_relevance_feedback(...)` nếu đã tồn tại;
+    nếu chưa thì fallback trực tiếp sang `rocchio_update(...)`.
+
+    Returns:
+        Tuple `(new_query_vector, actual_m, used_fallback)`.
+    """
+    if not results:
+        raise InvalidFeedbackError("Chưa có danh sách kết quả để thực hiện Pseudo-Relevance Feedback.")
+    if query_vector is None:
+        raise InvalidFeedbackError("Thiếu vector truy vấn hiện tại để cập nhật Pseudo-Relevance Feedback.")
+
+    actual_m = max(1, min(int(top_m), len(results)))
+    top_vectors = [indexer.get_vector_by_id(int(item["image_id"])) for item in results[:actual_m]]
+    alpha, beta, gamma = rocchio_params
+
+    prf_fn = getattr(rocchio_module, "pseudo_relevance_feedback", None)
+    if callable(prf_fn):
+        try:
+            sig = inspect.signature(prf_fn)
+            params = sig.parameters
+            kwargs: Dict[str, Any] = {}
+            if "alpha" in params:
+                kwargs["alpha"] = alpha
+            if "beta" in params:
+                kwargs["beta"] = beta
+            if "gamma" in params:
+                kwargs["gamma"] = gamma
+            if "top_m" in params:
+                kwargs["top_m"] = actual_m
+            elif "top_k" in params:
+                kwargs["top_k"] = actual_m
+
+            if "top_vectors" in params:
+                new_vec = prf_fn(query_vector=query_vector, top_vectors=top_vectors, **kwargs)
+            elif "retrieved_vectors" in params:
+                new_vec = prf_fn(query_vector=query_vector, retrieved_vectors=top_vectors, **kwargs)
+            else:
+                new_vec = prf_fn(query_vector, top_vectors, **kwargs)
+            return np.asarray(new_vec, dtype=np.float32).reshape(-1), actual_m, False
+        except CBIRError:
+            raise
+        except Exception:
+            pass
+
+    new_vec = rocchio_update(
+        query_vector=query_vector,
+        relevant_vectors=top_vectors,
+        irrelevant_vectors=[],
+        alpha=alpha,
+        beta=beta,
+        gamma=gamma,
+    )
+    return new_vec, actual_m, True
 
 
 def _scan_corel1k_images() -> List[Path]:
@@ -79,8 +540,12 @@ def _init_session_state() -> None:
     """Khởi tạo toàn bộ các khóa trạng thái chuẩn trong `st.session_state`."""
     defaults: Dict[str, Any] = {
         "indexer": None,
+        "late_fusion_indexer": None,
+        "clip_indexer": None,
         "is_real_index": False,
         "index_status_detail": "",
+        "search_mode": SEARCH_MODE_EARLY_FUSION,
+        "clip_text_query": "",
         "query_image_bytes": None,
         "query_filename": None,
         "query_source_kind": None,  # "upload" | "sample" | "corel1k"
@@ -89,10 +554,12 @@ def _init_session_state() -> None:
         "last_sample_selection": "(Không dùng ảnh mẫu)",
         "query_vector": None,
         "search_results": [],
+        "prev_rank_map": {},
         "feedback_round": 0,
         "last_elapsed_ms": None,
         "last_action_label": "",
         "round_history": [],
+        "explainable_cache": None,
         "eval_query_label": "",
         "eval_total_relevant": 6,
         "corel1k_notice": None,
@@ -134,13 +601,17 @@ def _load_or_refresh_indexer(force_reload: bool = False) -> FaissIndexer:
                 f"Đang chạy chế độ dự phòng `data/sample_images/` (**{indexer.get_total_images()} ảnh mẫu**)."
             )
         st.session_state["indexer"] = indexer
+        if force_reload:
+            st.session_state["late_fusion_indexer"] = None
+            st.session_state["clip_indexer"] = None
     return st.session_state["indexer"]
 
 
 def _reset_search_session() -> None:
-    """Đặt lại kết quả tìm kiếm, thời gian đo và lịch sử vòng phản hồi về trạng thái ban đầu."""
+    """Đặt lại kết quả tìm kiếm, bản đồ thứ hạng, thời gian đo và lịch sử vòng phản hồi."""
     st.session_state["query_vector"] = None
     st.session_state["search_results"] = []
+    st.session_state["prev_rank_map"] = {}
     st.session_state["feedback_round"] = 0
     st.session_state["last_elapsed_ms"] = None
     st.session_state["last_action_label"] = ""
@@ -200,8 +671,44 @@ def _record_round_snapshot(
         st.session_state["round_history"] = sorted(history, key=lambda item: item["round"])
 
 
-def _render_sidebar(indexer: FaissIndexer) -> Tuple[Tuple[float, float, float], int, Tuple[float, float, float]]:
-    """Hiển thị thanh bên cấu hình trọng số, Top-K, tham số Rocchio và thanh trạng thái Index."""
+def _render_explainable_panel(query_bytes: bytes, query_filename: Optional[str]) -> None:
+    """Hiển thị khu vực Explainable CBIR (3 cột ngang: HSV, LBP, HOG) cạnh ảnh truy vấn."""
+    with st.expander("Giải thích đặc trưng ảnh truy vấn (Explainable CBIR)", expanded=False):
+        try:
+            sig = hashlib.md5(query_bytes).hexdigest()
+            cache = st.session_state.get("explainable_cache")
+            if isinstance(cache, dict) and cache.get("sig") == sig:
+                visuals = cache["visuals"]
+            else:
+                img_rgb = load_and_preprocess_image(query_bytes, filename=query_filename)
+                visuals = generate_explainable_visuals(img_rgb)
+                st.session_state["explainable_cache"] = {"sig": sig, "visuals": visuals}
+
+            col_hsv, col_lbp, col_hog = st.columns(3)
+            with col_hsv:
+                st.markdown("**Biểu đồ màu HSV**")
+                st.image(visuals["hsv"]["image"], width="stretch")
+            with col_lbp:
+                st.markdown("**Bản đồ kết cấu LBP**")
+                st.image(visuals["lbp"]["image"], width="stretch")
+            with col_hog:
+                st.markdown("**Bản đồ hình dạng HOG**")
+                st.image(visuals["hog"]["image"], width="stretch")
+
+            if any(item.get("is_fallback", False) for item in visuals.values()):
+                st.caption(
+                    "(Bản xem trước UI — sẽ tự đồng bộ khi module đặc trưng v2.0 được merge)"
+                )
+        except CBIRError as exc:
+            st.warning(f"Không thể tạo hình ảnh giải thích đặc trưng [{exc.code}]: {exc.message}")
+        except Exception as exc:
+            st.warning(f"Không thể hiển thị trực quan hóa đặc trưng: {exc}")
+
+
+def _render_sidebar(
+    indexer: FaissIndexer,
+) -> Tuple[Tuple[float, float, float], int, Tuple[float, float, float], str]:
+    """Hiển thị thanh bên cấu hình chế độ tìm kiếm, trọng số, Top-K, tham số Rocchio và Index."""
     st.sidebar.title("Cấu hình CBIR")
     st.sidebar.caption("Nhóm 2 - 65HTTT | Đa phương tiện")
 
@@ -215,6 +722,28 @@ def _render_sidebar(indexer: FaissIndexer) -> Tuple[Tuple[float, float, float], 
     if st.sidebar.button("Kiểm tra / Nạp lại Index", width="stretch"):
         _load_or_refresh_indexer(force_reload=True)
         st.rerun()
+
+    st.sidebar.divider()
+    st.sidebar.subheader("0. Chế độ tìm kiếm (v1.0 / v2.0)")
+    search_mode = st.sidebar.radio(
+        "Chế độ tìm kiếm",
+        options=list(SEARCH_MODES),
+        key="search_mode",
+        help="Mặc định dùng Early Fusion (v1.0) để tương thích hoàn toàn với toàn bộ kiểm thử chuẩn.",
+    )
+
+    if search_mode == SEARCH_MODE_LATE_FUSION:
+        late_ok, late_msg, _ = check_late_fusion_availability()
+        if late_ok:
+            st.sidebar.success(late_msg)
+        else:
+            st.sidebar.info(late_msg)
+    elif search_mode == SEARCH_MODE_CLIP:
+        clip_ok, clip_msg, _ = check_clip_availability()
+        if clip_ok:
+            st.sidebar.success(clip_msg)
+        else:
+            st.sidebar.info(clip_msg)
 
     st.sidebar.divider()
     st.sidebar.subheader("1. Trọng số đa đặc trưng")
@@ -249,6 +778,7 @@ def _render_sidebar(indexer: FaissIndexer) -> Tuple[Tuple[float, float, float], 
 
     st.sidebar.divider()
     st.sidebar.markdown(f"**Tổng số ảnh trong kho:** `{indexer.get_total_images()}`")
+    st.sidebar.markdown(f"**Chế độ hiện tại:** `{search_mode}`")
     st.sidebar.markdown(f"**Vòng phản hồi hiện tại:** `Vòng {st.session_state['feedback_round']}`")
     if st.session_state["last_elapsed_ms"] is not None:
         st.sidebar.markdown(
@@ -259,7 +789,7 @@ def _render_sidebar(indexer: FaissIndexer) -> Tuple[Tuple[float, float, float], 
         _reset_search_session()
         st.rerun()
 
-    return weights_raw, top_k, (float(alpha), float(beta), float(gamma))
+    return weights_raw, top_k, (float(alpha), float(beta), float(gamma)), search_mode
 
 
 def _render_search_tab(
@@ -267,9 +797,53 @@ def _render_search_tab(
     weights_raw: Tuple[float, float, float],
     top_k: int,
     rocchio_params: Tuple[float, float, float],
+    search_mode: str = SEARCH_MODE_EARLY_FUSION,
 ) -> None:
-    """Tab 1: Tải ảnh / chọn ngẫu nhiên Corel-1K, đo tốc độ tìm kiếm và phản hồi Rocchio."""
+    """Tab 1: Tải ảnh / chọn ngẫu nhiên Corel-1K, Explainable CBIR, tìm kiếm và phản hồi Rocchio/PRF."""
     st.subheader("Chọn ảnh truy vấn (Hỗ trợ JPG, JPEG, PNG - tối đa 10MB)")
+
+    # Ô nhập mô tả văn bản khi bật chế độ CLIP Text-to-Image (v2.0)
+    clip_text_query = ""
+    if search_mode == SEARCH_MODE_CLIP:
+        clip_ok, clip_msg, clip_mod = check_clip_availability()
+        clip_text_query = st.text_input(
+            "Mô tả văn bản tìm kiếm (CLIP Text-to-Image)",
+            key="clip_text_query",
+            placeholder="Ví dụ: a red bus on the street, elephants on grass, beach sunset...",
+            help="Nhập mô tả bằng tiếng Anh (hoặc chọn ảnh bên dưới) để tìm kiếm trong không gian vector CLIP.",
+        )
+        if not clip_ok:
+            st.info(clip_msg)
+        else:
+            if st.button("Tìm kiếm bằng văn bản CLIP (Vòng 0)", type="primary"):
+                try:
+                    t_start = time.perf_counter()
+                    q_vec, results, action_label = _run_clip_search(
+                        deep_mod=clip_mod,
+                        text_query=clip_text_query,
+                        image_bytes=st.session_state.get("query_image_bytes"),
+                        filename=st.session_state.get("query_filename"),
+                        top_k=top_k,
+                    )
+                    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                    st.session_state["query_vector"] = q_vec
+                    st.session_state["search_results"] = results
+                    st.session_state["prev_rank_map"] = {}
+                    st.session_state["feedback_round"] = 0
+                    st.session_state["last_elapsed_ms"] = elapsed_ms
+                    st.session_state["last_action_label"] = action_label
+                    _record_round_snapshot(0, elapsed_ms, results, 0, 0)
+                    st.success(
+                        f"Tìm thấy {len(results)} ảnh theo CLIP trong **{_format_duration(elapsed_ms)}** (Vòng 0)."
+                    )
+                except CBIRError as exc:
+                    st.error(f"Lỗi [{exc.code}]: {exc.message}")
+                except Exception as exc:
+                    st.error(f"Không thể thực thi tìm kiếm CLIP: {exc}")
+    elif search_mode == SEARCH_MODE_LATE_FUSION:
+        late_ok, late_msg, _ = check_late_fusion_availability()
+        if not late_ok:
+            st.info(late_msg)
 
     col_upload, col_sample, col_random = st.columns([2, 1.3, 1.3])
     with col_upload:
@@ -349,7 +923,7 @@ def _render_search_tab(
     if st.session_state.get("corel1k_notice"):
         st.info(st.session_state["corel1k_notice"])
 
-    # Khu vực xem trước ảnh truy vấn & nút tìm kiếm Vòng 0
+    # Khu vực xem trước ảnh truy vấn, khung Explainable CBIR & nút tìm kiếm Vòng 0
     if st.session_state["query_image_bytes"] is not None:
         col_preview, col_action = st.columns([1, 2])
         gt_label = st.session_state.get("query_ground_truth_label", "")
@@ -385,33 +959,93 @@ def _render_search_tab(
             if st.button("Tìm kiếm ảnh tương tự (Vòng 0)", type="primary"):
                 try:
                     t_start = time.perf_counter()
-                    img_rgb = load_and_preprocess_image(
-                        st.session_state["query_image_bytes"],
-                        filename=st.session_state["query_filename"],
-                    )
-                    query_vec = extract_all_features(img_rgb, weights=weights_raw)
-                    results = indexer.search(query_vec, top_k=top_k)
-                    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+                    if search_mode == SEARCH_MODE_LATE_FUSION:
+                        late_ok, late_msg, late_cls = check_late_fusion_availability()
+                        if not late_ok or late_cls is None:
+                            st.info(late_msg)
+                        else:
+                            img_rgb = load_and_preprocess_image(
+                                st.session_state["query_image_bytes"],
+                                filename=st.session_state["query_filename"],
+                            )
+                            results = _run_late_fusion_search(late_cls, img_rgb, weights_raw, top_k)
+                            query_vec = extract_all_features(img_rgb, weights=weights_raw)
+                            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
 
-                    st.session_state["query_vector"] = query_vec
-                    st.session_state["search_results"] = results
-                    st.session_state["feedback_round"] = 0
-                    st.session_state["last_weights"] = weights_raw
-                    st.session_state["last_elapsed_ms"] = elapsed_ms
-                    st.session_state["last_action_label"] = "Tìm kiếm ban đầu (Vòng 0)"
+                            st.session_state["query_vector"] = query_vec
+                            st.session_state["search_results"] = results
+                            st.session_state["prev_rank_map"] = {}
+                            st.session_state["feedback_round"] = 0
+                            st.session_state["last_weights"] = weights_raw
+                            st.session_state["last_elapsed_ms"] = elapsed_ms
+                            st.session_state["last_action_label"] = "Dynamic Late Fusion (Vòng 0)"
 
-                    _record_round_snapshot(
-                        round_idx=0,
-                        elapsed_ms=elapsed_ms,
-                        results=results,
-                        n_relevant=0,
-                        n_irrelevant=0,
-                    )
-                    st.success(
-                        f"Tìm thấy {len(results)} ảnh tương tự trong **{_format_duration(elapsed_ms)}** (Vòng 0)."
-                    )
+                            _record_round_snapshot(0, elapsed_ms, results, 0, 0)
+                            st.success(
+                                f"Tìm thấy {len(results)} ảnh bằng **Dynamic Late Fusion** trong "
+                                f"**{_format_duration(elapsed_ms)}** (Vòng 0)."
+                            )
+                    elif search_mode == SEARCH_MODE_CLIP:
+                        clip_ok, clip_msg, clip_mod = check_clip_availability()
+                        if not clip_ok or clip_mod is None:
+                            st.info(clip_msg)
+                        else:
+                            query_vec, results, action_label = _run_clip_search(
+                                deep_mod=clip_mod,
+                                text_query=clip_text_query,
+                                image_bytes=st.session_state["query_image_bytes"],
+                                filename=st.session_state["query_filename"],
+                                top_k=top_k,
+                            )
+                            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+                            st.session_state["query_vector"] = query_vec
+                            st.session_state["search_results"] = results
+                            st.session_state["prev_rank_map"] = {}
+                            st.session_state["feedback_round"] = 0
+                            st.session_state["last_elapsed_ms"] = elapsed_ms
+                            st.session_state["last_action_label"] = action_label
+
+                            _record_round_snapshot(0, elapsed_ms, results, 0, 0)
+                            st.success(
+                                f"Tìm thấy {len(results)} ảnh bằng **CLIP** trong "
+                                f"**{_format_duration(elapsed_ms)}** (Vòng 0)."
+                            )
+                    else:
+                        # Chế độ mặc định v1.0: Thủ công (Early Fusion - v1.0)
+                        img_rgb = load_and_preprocess_image(
+                            st.session_state["query_image_bytes"],
+                            filename=st.session_state["query_filename"],
+                        )
+                        query_vec = extract_all_features(img_rgb, weights=weights_raw)
+                        results = indexer.search(query_vec, top_k=top_k)
+                        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+                        st.session_state["query_vector"] = query_vec
+                        st.session_state["search_results"] = results
+                        st.session_state["prev_rank_map"] = {}
+                        st.session_state["feedback_round"] = 0
+                        st.session_state["last_weights"] = weights_raw
+                        st.session_state["last_elapsed_ms"] = elapsed_ms
+                        st.session_state["last_action_label"] = "Tìm kiếm ban đầu (Vòng 0)"
+
+                        _record_round_snapshot(
+                            round_idx=0,
+                            elapsed_ms=elapsed_ms,
+                            results=results,
+                            n_relevant=0,
+                            n_irrelevant=0,
+                        )
+                        st.success(
+                            f"Tìm thấy {len(results)} ảnh tương tự trong **{_format_duration(elapsed_ms)}** (Vòng 0)."
+                        )
                 except CBIRError as exc:
                     st.error(f"Lỗi [{exc.code}]: {exc.message}")
+
+        _render_explainable_panel(
+            st.session_state["query_image_bytes"],
+            st.session_state.get("query_filename"),
+        )
     else:
         st.info(
             "Vui lòng tải lên một ảnh JPG/PNG, chọn ảnh mẫu, hoặc nhấn "
@@ -427,6 +1061,7 @@ def _render_search_tab(
         return
 
     current_round = st.session_state["feedback_round"]
+    prev_rank_map: Dict[str, int] = st.session_state.get("prev_rank_map", {})
     elapsed_ms = st.session_state.get("last_elapsed_ms")
     avg_score = float(np.mean([float(item.get("score", 0.0)) for item in results]))
 
@@ -455,7 +1090,7 @@ def _render_search_tab(
 
     st.caption(
         "Đánh dấu **Relevant (Phù hợp)** hoặc **Irrelevant (Không phù hợp)** trên từng ảnh, "
-        "sau đó nhấn **Cập nhật tìm kiếm (Rocchio)** để tinh chỉnh kết quả."
+        "sau đó nhấn **Cập nhật tìm kiếm (Rocchio)** hoặc **Tinh chỉnh tự động (PRF)** để tinh chỉnh kết quả."
     )
 
     relevant_ids: List[int] = []
@@ -475,9 +1110,18 @@ def _render_search_tab(
                 else:
                     st.warning(f"Không tìm thấy file ảnh: {img_path.name}")
 
-                st.markdown(
-                    f"**#{rank}** | Nhãn: `{item['label']}` | Điểm: `{float(item['score']):.4f}`"
-                )
+                if current_round >= 1:
+                    badge = compute_rank_delta(item["image_id"], rank, prev_rank_map)
+                    badge_html = format_rank_delta_badge_html(badge)
+                    st.markdown(
+                        f"**#{rank}** {badge_html} | Nhãn: `{item['label']}` | Điểm: `{float(item['score']):.4f}`",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.markdown(
+                        f"**#{rank}** | Nhãn: `{item['label']}` | Điểm: `{float(item['score']):.4f}`"
+                    )
+
                 key_prefix = f"r{current_round}_img{item['image_id']}_{rank}"
                 is_rel = st.checkbox("Relevant (Phù hợp)", key=f"rel_{key_prefix}")
                 is_irrel = st.checkbox("Irrelevant (Không phù hợp)", key=f"irrel_{key_prefix}")
@@ -490,11 +1134,38 @@ def _render_search_tab(
                     irrelevant_ids.append(int(item["image_id"]))
 
     st.divider()
-    col_btn, col_info = st.columns([1, 2])
+    max_prf_m = max(1, len(results))
+    if "prf_top_m" in st.session_state and int(st.session_state["prf_top_m"]) > max_prf_m:
+        st.session_state["prf_top_m"] = max_prf_m
+
+    col_btn, col_prf_m, col_prf_btn, col_info = st.columns([1.3, 0.8, 1.3, 1.2])
     with col_btn:
         update_clicked = st.button("Cập nhật tìm kiếm (Rocchio)", type="primary", width="stretch")
+    with col_prf_m:
+        prf_top_m = st.number_input(
+            "Top-M (PRF)",
+            min_value=1,
+            max_value=max_prf_m,
+            value=min(3, max_prf_m),
+            step=1,
+            key="prf_top_m",
+            label_visibility="collapsed",
+            help="Số lượng ảnh Top-M đầu tiên được dùng tự động làm Relevant cho PRF.",
+        )
+    with col_prf_btn:
+        prf_clicked = st.button(
+            f"Tinh chỉnh tự động (PRF Top-{int(prf_top_m)})",
+            width="stretch",
+            help="Pseudo-Relevance Feedback: tự động chọn Top-M ảnh đầu làm Relevant và cập nhật Rocchio.",
+        )
     with col_info:
         st.write(f"Đang chọn: **{len(relevant_ids)} Relevant**, **{len(irrelevant_ids)} Irrelevant**")
+
+    active_indexer = (
+        st.session_state["clip_indexer"]
+        if search_mode == SEARCH_MODE_CLIP and st.session_state.get("clip_indexer") is not None
+        else indexer
+    )
 
     if update_clicked:
         try:
@@ -507,8 +1178,8 @@ def _render_search_tab(
             alpha, beta, gamma = rocchio_params
 
             t_start = time.perf_counter()
-            rel_vecs = [indexer.get_vector_by_id(img_id) for img_id in relevant_ids]
-            irrel_vecs = [indexer.get_vector_by_id(img_id) for img_id in irrelevant_ids]
+            rel_vecs = [active_indexer.get_vector_by_id(img_id) for img_id in relevant_ids]
+            irrel_vecs = [active_indexer.get_vector_by_id(img_id) for img_id in irrelevant_ids]
 
             new_query_vec = rocchio_update(
                 query_vector=q_vec,
@@ -518,10 +1189,11 @@ def _render_search_tab(
                 beta=beta,
                 gamma=gamma,
             )
-            new_results = indexer.search(new_query_vec, top_k=top_k)
+            new_results = active_indexer.search(new_query_vec, top_k=top_k)
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
 
             next_round = current_round + 1
+            st.session_state["prev_rank_map"] = build_rank_map(results)
             st.session_state["query_vector"] = new_query_vec
             st.session_state["search_results"] = new_results
             st.session_state["feedback_round"] = next_round
@@ -534,6 +1206,39 @@ def _render_search_tab(
                 results=new_results,
                 n_relevant=len(relevant_ids),
                 n_irrelevant=len(irrelevant_ids),
+            )
+            st.rerun()
+        except CBIRError as exc:
+            st.error(f"Lỗi [{exc.code}]: {exc.message}")
+
+    if prf_clicked:
+        try:
+            q_vec = st.session_state.get("query_vector")
+            t_start = time.perf_counter()
+            new_query_vec, actual_m, _ = run_pseudo_relevance_feedback(
+                query_vector=q_vec,
+                results=results,
+                indexer=active_indexer,
+                top_m=int(prf_top_m),
+                rocchio_params=rocchio_params,
+            )
+            new_results = active_indexer.search(new_query_vec, top_k=top_k)
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+
+            next_round = current_round + 1
+            st.session_state["prev_rank_map"] = build_rank_map(results)
+            st.session_state["query_vector"] = new_query_vec
+            st.session_state["search_results"] = new_results
+            st.session_state["feedback_round"] = next_round
+            st.session_state["last_elapsed_ms"] = elapsed_ms
+            st.session_state["last_action_label"] = f"PRF tự động Top-{actual_m} (Vòng {next_round})"
+
+            _record_round_snapshot(
+                round_idx=next_round,
+                elapsed_ms=elapsed_ms,
+                results=new_results,
+                n_relevant=actual_m,
+                n_irrelevant=0,
             )
             st.rerun()
         except CBIRError as exc:
@@ -623,6 +1328,13 @@ def _render_evaluation_tab() -> None:
                     }
                 )
             st.dataframe(table_rows, width="stretch", hide_index=True)
+            st.download_button(
+                label="Tải bảng lịch sử các vòng (.csv)",
+                data=_round_history_to_csv_bytes(table_rows),
+                file_name="cbir_round_history.csv",
+                mime="text/csv",
+                key="download_round_history_csv",
+            )
         else:
             st.info(
                 "Chưa có lịch sử tìm kiếm trong phiên hiện tại. Hãy chạy **Tìm kiếm ảnh tương tự (Vòng 0)** "
@@ -650,8 +1362,16 @@ def _render_evaluation_tab() -> None:
             chart_rounds_metrics = st.session_state["mock_rounds_metrics"]
 
         fig = evaluate_feedback_rounds(chart_rounds_metrics)
+        png_bytes = _figure_to_png_bytes(fig)
         st.pyplot(fig)
         plt.close(fig)
+        st.download_button(
+            label="Tải biểu đồ đánh giá (.png)",
+            data=png_bytes,
+            file_name="cbir_evaluation_chart.png",
+            mime="image/png",
+            key="download_eval_chart_png",
+        )
     except CBIRError as exc:
         st.error(f"Lỗi đánh giá [{exc.code}]: {exc.message}")
 
@@ -672,13 +1392,13 @@ def main() -> None:
         "Kết hợp đa đặc trưng **(HSV + LBP + HOG)**, lập chỉ mục **FAISS** và phản hồi tương tác **Rocchio**."
     )
 
-    weights_raw, top_k, rocchio_params = _render_sidebar(indexer)
+    weights_raw, top_k, rocchio_params, search_mode = _render_sidebar(indexer)
 
     tab_search, tab_eval = st.tabs(
         ["Tìm kiếm & Phản hồi tương tác (Rocchio)", "Đánh giá hệ thống (Precision/Recall/mAP)"]
     )
     with tab_search:
-        _render_search_tab(indexer, weights_raw, top_k, rocchio_params)
+        _render_search_tab(indexer, weights_raw, top_k, rocchio_params, search_mode=search_mode)
     with tab_eval:
         _render_evaluation_tab()
 
