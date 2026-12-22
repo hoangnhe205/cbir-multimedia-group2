@@ -356,7 +356,7 @@ deactivate UI
 
 ---
 
-## 8. Sơ đồ Use Case (PlantUML) & Bảng Phân công Công việc (Nhóm 2 - 65HTTT)
+## 8. Sơ đồ Use Case (PlantUML) & Lộ trình Phát triển, Phân công Nhiệm vụ (Nhóm 2 - 65HTTT)
 
 ### 8.1. Sơ đồ Use Case (PlantUML)
 ```plantuml
@@ -396,22 +396,53 @@ UC06 ..> UC04 : <<extend>>
 @enduml
 ```
 
-### 8.2. Bảng phân công công việc & quy ước nhánh Git
+### 8.2. Lộ trình phát triển & Phân công nhiệm vụ (Roadmap & Task Allocation)
 
-| STT | Họ và tên | MSSV | Vai trò | Phạm vi công việc & File phụ trách | Nhánh Git |
-| :-: | :--- | :---: | :--- | :--- | :--- |
-| 1 | **Nguyễn Việt Hoàng** | `2351160522` | **Trưởng nhóm / Tech Lead** | Xây dựng giao diện `app.py`, quản lý trạng thái phiên `st.session_state`, kết nối luồng hệ thống, review PR & tích hợp toàn bộ dự án. | `main` / `feature/ui-integration` |
-| 2 | **Dương Quỳnh Trang** | `2351160559` | Thành viên | Tiền xử lý ảnh `core/image_utils.py`, định nghĩa mã lỗi chuẩn `core/errors.py`, trích xuất đặc trưng màu sắc HSV Histogram `core/features/color.py`. | `feature/color-utils` |
-| 3 | **Triệu Thị Tuyết Mai** | `2351160535` | Thành viên | Trích xuất đặc trưng kết cấu LBP `core/features/texture.py`, hình dạng HOG `core/features/shape.py`, ghép đa đặc trưng có trọng số `core/features/fusion.py`. | `feature/texture-shape-fusion` |
-| 4 | **Lê Duy Khánh** | `2351160532` | Thành viên | Lập chỉ mục & tìm kiếm vector FAISS `core/indexing/indexer.py`, xây dựng script chạy lập chỉ mục offline `scripts/build_index.py`. | `feature/indexing-faiss` |
-| 5 | **Bùi Ngọc Tùng Sơn** | `2351160546` | Thành viên | Thuật toán phản hồi tương tác Rocchio `core/feedback/rocchio.py`, bộ chỉ số đánh giá Precision@K / Recall@K / AP / mAP & vẽ biểu đồ `evaluation/metrics.py`. | `feature/feedback-eval` |
+Toàn bộ các hạng mục nâng cấp của **Đợt 2** và **Đợt 3** được gộp chung vào một bản phát hành duy nhất **`v2.0`**, phát triển song song theo 5 luồng thành viên trên nền tảng **`v1.0`** đã nghiệm thu.
 
-### 8.3. Quy trình làm việc với Git cho nhóm
-1. Mỗi thành viên tách nhánh từ `main` đúng tên nhánh đã phân công ở bảng trên:
-   ```bash
-   git checkout main
-   git pull origin main
-   git checkout -b <ten-nhanh-cua-ban>
-   ```
-2. Chỉ chỉnh sửa các file thuộc phạm vi phụ trách (giữ nguyên chữ ký hàm và định dạng dữ liệu đầu vào/đầu ra đã đặc tả tại Mục 3.4 để không làm vỡ tích hợp).
-3. Kiểm thử cục bộ, commit theo thông điệp rõ ràng (`feat:`, `fix:`, `docs:`) và tạo Pull Request về nhánh `main` để Trưởng nhóm review trước khi merge.
+#### Quy ước chung cho cả nhóm (Git & CI)
+- **Luồng nhánh:** Mọi tính năng mới đều tách nhánh riêng từ `dev` (`feat/v2-...`), mở Pull Request nhắm vào `dev`. Chỉ khi đủ **5/5 luồng GitHub Actions CI xanh** mới gộp `dev` → `main` và gắn tag phiên bản.
+  ```bash
+  git checkout dev
+  git pull origin dev
+  git checkout -b feat/v2-<ten-tinh-nang>
+  ```
+- **Tương thích ngược:** Không phá vỡ chữ ký các hàm cốt lõi của `v1.0` (chỉ thêm tham số mặc định hoặc thêm hàm/file mới) để bộ **62 unit test** hiện tại luôn PASS.
+- **Thư viện Deep Learning:** Tách `torch`, `open-clip-torch`, `timm`, `rembg`... vào file riêng `requirements-dl.txt` và dùng cơ chế nạp động (*lazy/optional import*) để không làm chậm hoặc lỗi CI mặc định.
+- **File chỉ mục:** Lưu riêng các file `.faiss` mới (`cbir_hsv.faiss`, `cbir_lbp.faiss`, `cbir_hog.faiss`, `cbir_clip.faiss`, `cbir_dinov2.faiss`) trong `data/index/` (đã nằm trong `.gitignore`).
+
+---
+
+#### Đợt 1 — Phiên bản `v1.0`: Nền tảng CBIR cốt lõi (Đã hoàn thành — 5/5 CI, 62/62 tests)
+
+| STT | Họ và tên | MSSV | Vai trò | Phạm vi công việc & File phụ trách | Trạng thái |
+| :-: | :--- | :---: | :--- | :--- | :---: |
+| 1 | **Nguyễn Việt Hoàng** | `2351160522` | **Trưởng nhóm / Tech Lead** | Giao diện Streamlit (`app.py`), luồng kiểm thử UI AC03, điều phối kiến trúc, Git workflow (`dev` → `main`) và GitHub Actions CI. | `[x]` Hoàn thành |
+| 2 | **Dương Quỳnh Trang** | `2351160559` | Thành viên | Tiền xử lý ảnh, kiểm tra đầu vào & trích xuất đặc trưng màu HSV (`core/image_utils.py`, `core/features/color.py`). | `[x]` Hoàn thành |
+| 3 | **Triệu Thị Tuyết Mai** | `2351160535` | Thành viên | Trích xuất đặc trưng kết cấu LBP, hình dạng HOG & hợp nhất đa đặc trưng Early Fusion (`core/features/texture.py`, `core/features/shape.py`, `core/features/fusion.py`). | `[x]` Hoàn thành |
+| 4 | **Lê Duy Khánh** | `2351160532` | Thành viên | Lập chỉ mục và tìm kiếm vector với FAISS (`core/indexing/indexer.py`, `scripts/build_index.py`). | `[x]` Hoàn thành |
+| 5 | **Bùi Ngọc Tùng Sơn** | `2351160546` | Thành viên | Phản hồi tương tác Rocchio & bộ đánh giá hiệu năng Precision@K, Recall@K, AP, mAP, vẽ biểu đồ (`core/feedback/rocchio.py`, `evaluation/`). | `[x]` Hoàn thành |
+
+---
+
+#### Đợt 2 — Phiên bản `v2.0` (Phần 1): Explainable CBIR, Dynamic Late Fusion, CLIP & Benchmark tự động
+
+| STT | Họ và tên | Nội dung nâng cấp | Phạm vi File | Nhánh Git | Trạng thái |
+| :-: | :--- | :--- | :--- | :--- | :---: |
+| 1 | **Nguyễn Việt Hoàng** | Giao diện Explainable CBIR (hiển thị biểu đồ màu HSV, ảnh LBP, ảnh HOG cạnh ảnh truy vấn), huy hiệu tăng/giảm hạng Rocchio (`▲ +4`, `▼ -2`), và công tắc chuyển chế độ *Thủ công / Late Fusion / CLIP (Text-to-Image)* trên `app.py`. | `app.py` | `feat/v2-ui-explainable` | `[ ]` Đang/Chưa thực hiện |
+| 2 | **Dương Quỳnh Trang** | Thêm tùy chọn Letterbox padding (giữ nguyên tỷ lệ 3:2 / 2:3 của Corel-1K không bị méo khi resize 256×256) và viết hàm xuất ảnh trực quan hóa biểu đồ màu HSV cho giao diện. | `core/image_utils.py`, `core/features/color.py` | `feat/v2-letterbox-hsv-vis` | `[ ]` Đang/Chưa thực hiện |
+| 3 | **Triệu Thị Tuyết Mai** | Thêm chế độ Deep Embedding (CLIP / ResNet-50) tách riêng ở file mới (hỗ trợ trích xuất cả ảnh và văn bản) + viết hàm xuất ảnh trực quan hóa LBP/HOG cho giao diện hiển thị. | `core/features/deep.py`, `core/features/texture.py`, `core/features/shape.py` | `feat/v2-deep-clip` | `[ ]` Đang/Chưa thực hiện |
+| 4 | **Lê Duy Khánh** | Nâng cấp Dynamic Late Fusion (lưu 3 file chỉ mục FAISS riêng cho HSV, LBP, HOG để kéo slider tính điểm tuyến tính thời gian thực) + thêm tùy chọn chỉ mục xấp xỉ `IndexHNSWFlat` và nạp thêm `cbir_clip.faiss`. | `core/indexing/indexer.py`, `scripts/build_index.py` | `feat/v2-late-fusion-ann` | `[ ]` Đang/Chưa thực hiện |
+| 5 | **Bùi Ngọc Tùng Sơn** | Thêm Pseudo-Relevance Feedback (tự chọn Top-K vòng đầu làm Relevant khi bấm nút tự động) + viết script `scripts/run_benchmark.py` chạy tự động 10 lớp Corel-1K để xuất bảng CSV và biểu đồ so sánh (Đơn đặc trưng vs Đa đặc trưng vs Late Fusion vs CLIP). | `core/feedback/rocchio.py`, `scripts/run_benchmark.py` | `feat/v2-prf-benchmark` | `[ ]` Đang/Chưa thực hiện |
+
+---
+
+#### Đợt 3 — Phiên bản `v2.0` (Phần 2): Object-level CBIR, Dynamic Index, Active Learning & API
+
+| STT | Họ và tên | Nội dung nâng cấp | Giá trị / Mục tiêu | Phạm vi File | Nhánh Git | Trạng thái |
+| :-: | :--- | :--- | :--- | :--- | :--- | :---: |
+| 1 | **Nguyễn Việt Hoàng** | Backend REST API + Giao diện nâng cao: tách lõi thành FastAPI (`api/server.py` có Swagger `/docs`), đóng gói Docker Compose; trên `app.py` thêm Crop-to-Search (khoanh vùng vật thể trong ảnh để tìm) và Composed Search (tìm bằng Ảnh + mô tả chữ cùng lúc, ví dụ ảnh xe buýt + `"red"`). | Triển khai dịch vụ chuẩn API/Docker và nâng cấp truy vấn vùng chọn / đa phương thức ảnh + chữ. | `api/server.py`, `Dockerfile`, `docker-compose.yml`, `app.py` | `feat/v2-api-crop-ui` | `[ ]` Chưa thực hiện |
+| 2 | **Dương Quỳnh Trang** | Tiền xử lý thông minh & Quản trị chất lượng ảnh: thêm chế độ Tách nền / tự động cắt vật thể chính (GrabCut hoặc `rembg` / YOLOv8-nano) giảm nhiễu nền cho các lớp như `beaches`, `mountains`, `elephants`; viết module Phát hiện ảnh trùng / gần trùng (Near-Duplicate Detection) cảnh báo khi nạp ảnh mới vào kho. | Giảm nhiễu nền cho tìm kiếm object-level và kiểm soát chất lượng dữ liệu, tránh ảnh trùng lặp. | `core/image_utils.py`, `core/dedup.py` | `feat/v2-foreground-dedup` | `[ ]` Chưa thực hiện |
+| 3 | **Triệu Thị Tuyết Mai** | Deep Retrieval thế hệ mới & Bản đồ nhiệt giải thích: tích hợp thêm DINOv2 (đối chiếu với CLIP), cài đặt Composed Query (tổ hợp vector ảnh + vector chữ trong không gian CLIP) và tạo Heatmap giải thích (Patch Similarity / Grad-CAM) khoanh vùng phần ảnh quyết định độ tương đồng. | Cải thiện truy xuất ngữ nghĩa/hình thái sâu và giải thích trực quan vùng ảnh quyết định kết quả. | `core/features/deep.py`, `core/features/explain.py` | `feat/v2-dinov2-heatmap` | `[ ]` Chưa thực hiện |
+| 4 | **Lê Duy Khánh** | Kho vector động & Tìm kiếm 2 tầng quy mô lớn: nâng cấp `FaissIndexer` hỗ trợ Thêm / Xóa ảnh trực tiếp (Incremental Add/Delete) không cần chạy lại `build_index.py`, thêm lọc theo metadata (lọc theo nhãn/thư mục), bổ sung chỉ mục nén `IndexIVFPQ` và cơ chế Re-ranking 2 tầng (lọc thô ANN → xếp hạng lại chính xác) trên tập ảnh lớn hơn (Corel-10K). | Cập nhật kho ảnh tức thời, tiết kiệm bộ nhớ và mở rộng quy mô tìm kiếm lên Corel-10K. | `core/indexing/indexer.py`, `scripts/build_index.py` | `feat/v2-dynamic-index-rerank` | `[ ]` Chưa thực hiện |
+| 5 | **Bùi Ngọc Tùng Sơn** | Phản hồi học chủ động & Không gian trực quan hóa: nâng cấp phản hồi tương tác bằng SVM Active Learning (hoặc Alpha-Query Expansion) xử lý các lớp đa cụm mà Rocchio đơn cực bị yếu; mở rộng `evaluation/` với PR-Curve, Confusion Matrix Top-K và biểu đồ t-SNE / UMAP 2D vẽ các cụm ảnh trong không gian vector. | Xử lý hiệu quả các lớp đa cụm và cung cấp bộ phân tích định lượng, trực quan hóa không gian vector chuyên sâu. | `core/feedback/svm_rf.py`, `evaluation/visualize.py` | `feat/v2-active-svm-tsne` | `[ ]` Chưa thực hiện |
