@@ -248,15 +248,17 @@ class TestV2GracefulFallbacks(unittest.TestCase):
         rng = np.random.default_rng(7)
         img_rgb = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
 
-        # Khi module v2.0 chưa có các hàm visualize_* -> dùng fallback nội bộ nhẹ
+        # Kiểm tra đầu ra trực quan hóa cho cả chế độ hàm thật v2.0 lẫn fallback nội bộ
         visuals = app.generate_explainable_visuals(img_rgb)
         self.assertEqual(set(visuals.keys()), {"hsv", "lbp", "hog"})
-        self.assertIsInstance(visuals["hsv"]["image"], bytes)
-        self.assertGreater(len(visuals["hsv"]["image"]), 100)
-        self.assertIsInstance(visuals["lbp"]["image"], np.ndarray)
-        self.assertEqual(visuals["lbp"]["image"].dtype, np.uint8)
-        self.assertIsInstance(visuals["hog"]["image"], np.ndarray)
-        self.assertEqual(visuals["hog"]["image"].dtype, np.uint8)
+        for key in ("hsv", "lbp", "hog"):
+            vis_img = visuals[key]["image"]
+            self.assertIsInstance(vis_img, (bytes, np.ndarray))
+            if isinstance(vis_img, bytes):
+                self.assertGreater(len(vis_img), 100)
+            else:
+                self.assertEqual(vis_img.dtype, np.uint8)
+                self.assertGreater(vis_img.size, 0)
 
         # Khi module v2.0 đã có visualize_lbp -> ưu tiên gọi hàm đó (is_fallback=False)
         custom_lbp = np.full((64, 64, 3), 128, dtype=np.uint8)
@@ -339,27 +341,42 @@ class TestUiV2ExplainableAppTest(unittest.TestCase):
         at = self._new_app()
         mode_radio = [r for r in at.sidebar.radio if r.label == "Chế độ tìm kiếm"][0]
 
-        # Chuyển sang Dynamic Late Fusion (v2.0) -> không crash, hiển thị st.info khi thiếu file/lớp
+        # Chuyển sang Dynamic Late Fusion (v2.0) -> không crash; chấp nhận cả info (thiếu file) lẫn success (đã có file)
         mode_radio.set_value(app.SEARCH_MODE_LATE_FUSION)
         self._run(at)
         self.assertEqual(at.session_state["search_mode"], app.SEARCH_MODE_LATE_FUSION)
-        all_infos = [i.value for i in at.info] + [i.value for i in at.sidebar.info]
+        all_late_msgs = (
+            [i.value for i in at.info]
+            + [i.value for i in at.sidebar.info]
+            + [s.value for s in at.success]
+            + [s.value for s in at.sidebar.success]
+        )
         self.assertTrue(
-            any("Late Fusion" in msg or "LateFusionIndexer" in msg for msg in all_infos),
-            f"Thiếu thông báo hướng dẫn Late Fusion: {all_infos}",
+            any(
+                "Late Fusion" in msg
+                or "MultiIndexLateFusion" in msg
+                or "LateFusionIndexer" in msg
+                for msg in all_late_msgs
+            ),
+            f"Thiếu thông báo trạng thái/hướng dẫn Late Fusion: {all_late_msgs}",
         )
 
-        # Chuyển sang CLIP Text-to-Image (v2.0) -> không ImportError, có ô text_input & st.info
+        # Chuyển sang CLIP Text-to-Image (v2.0) -> không ImportError, có ô text_input & thông báo trạng thái
         mode_radio = [r for r in at.sidebar.radio if r.label == "Chế độ tìm kiếm"][0]
         mode_radio.set_value(app.SEARCH_MODE_CLIP)
         self._run(at)
         self.assertEqual(at.session_state["search_mode"], app.SEARCH_MODE_CLIP)
         clip_inputs = [t for t in at.text_input if "CLIP" in t.label]
         self.assertTrue(clip_inputs, "Phải hiển thị ô nhập văn bản khi ở chế độ CLIP")
-        all_infos = [i.value for i in at.info] + [i.value for i in at.sidebar.info]
+        all_clip_msgs = (
+            [i.value for i in at.info]
+            + [i.value for i in at.sidebar.info]
+            + [s.value for s in at.success]
+            + [s.value for s in at.sidebar.success]
+        )
         self.assertTrue(
-            any("CLIP" in msg or "requirements-dl.txt" in msg for msg in all_infos),
-            f"Thiếu thông báo hướng dẫn CLIP: {all_infos}",
+            any("CLIP" in msg or "requirements-dl.txt" in msg for msg in all_clip_msgs),
+            f"Thiếu thông báo trạng thái/hướng dẫn CLIP: {all_clip_msgs}",
         )
 
     def test_search_then_prf_updates_round_and_prev_rank_map(self):
