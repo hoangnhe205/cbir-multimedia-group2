@@ -16,14 +16,20 @@ import numpy as np
 
 DEFAULT_CLIP_MODEL: str = "ViT-B-32"
 DEFAULT_CLIP_PRETRAINED: str = "laion2b_s34b_b79k"
+DEFAULT_DINOV2_MODEL: str = "vit_small_patch14_dinov2.lvd142m"
 
 _CLIP_INSTALL_HINT: str = (
     "Thiếu thư viện Deep Learning để chạy CLIP. "
     "Vui lòng cài đặt các gói tùy chọn bằng lệnh: pip install -r requirements-dl.txt"
 )
+_DINOV2_INSTALL_HINT: str = (
+    "Thiếu thư viện Deep Learning để chạy DINOv2 (`torch`, `timm`, `Pillow`). "
+    "Vui lòng cài đặt các gói tùy chọn bằng lệnh: pip install -r requirements-dl.txt"
+)
 
 _CACHE_LOCK = threading.Lock()
 _CLIP_MODEL_CACHE: Dict[Tuple[str, str, str], Tuple[Any, Any, Any, str]] = {}
+_DINOV2_MODEL_CACHE: Dict[Tuple[str, str], Tuple[Any, Any, str]] = {}
 
 
 def is_clip_available() -> bool:
@@ -38,10 +44,30 @@ def is_clip_available() -> bool:
         return False
 
 
+def is_dinov2_available() -> bool:
+    """Trả về True nếu môi trường đã cài đủ thư viện chạy DINOv2, False nếu thiếu."""
+    try:
+        has_torch = importlib.util.find_spec("torch") is not None
+        has_pil = importlib.util.find_spec("PIL") is not None
+        has_backbone = (
+            importlib.util.find_spec("timm") is not None
+            or importlib.util.find_spec("torchvision") is not None
+        )
+        return has_torch and has_pil and has_backbone
+    except Exception:
+        return False
+
+
 def clear_clip_cache() -> None:
     """Xóa bộ nhớ đệm mô hình CLIP (hữu ích khi giải phóng RAM hoặc kiểm thử)."""
     with _CACHE_LOCK:
         _CLIP_MODEL_CACHE.clear()
+
+
+def clear_dinov2_cache() -> None:
+    """Xóa bộ nhớ đệm mô hình DINOv2 (hữu ích khi giải phóng RAM hoặc kiểm thử)."""
+    with _CACHE_LOCK:
+        _DINOV2_MODEL_CACHE.clear()
 
 
 def _import_dl_dependencies() -> Tuple[Any, Any, Any]:
@@ -95,8 +121,8 @@ def _l2_normalize_1d(vec: np.ndarray) -> np.ndarray:
     return (arr / norm).astype(np.float32)
 
 
-def extract_clip_image_embedding(img_bgr: np.ndarray) -> np.ndarray:
-    """Trích xuất vector đặc trưng ảnh CLIP 1D float32 đã chuẩn hóa L2."""
+def _validate_bgr_image(img_bgr: np.ndarray, model_label: str) -> np.ndarray:
+    """Kiểm tra ảnh đầu vào dạng np.ndarray (H, W, 3) hợp lệ."""
     if (
         img_bgr is None
         or not isinstance(img_bgr, np.ndarray)
@@ -105,19 +131,30 @@ def extract_clip_image_embedding(img_bgr: np.ndarray) -> np.ndarray:
         or img_bgr.shape[0] < 1
         or img_bgr.shape[1] < 1
     ):
-        raise ValueError("Ảnh đầu vào cho CLIP phải là np.ndarray có shape (H, W, 3) hợp lệ.")
+        raise ValueError(
+            f"Ảnh đầu vào cho {model_label} phải là np.ndarray có shape (H, W, 3) hợp lệ."
+        )
     if not np.issubdtype(img_bgr.dtype, np.number) or not np.all(np.isfinite(img_bgr)):
-        raise ValueError("Ảnh đầu vào cho CLIP chứa giá trị không hợp lệ.")
+        raise ValueError(f"Ảnh đầu vào cho {model_label} chứa giá trị không hợp lệ.")
+    return img_bgr
 
-    model, preprocess, _, device, torch, pil_image = _load_clip_components()
 
+def _bgr_to_uint8_rgb(img_bgr: np.ndarray) -> np.ndarray:
+    """Chuyển ảnh BGR (uint8 hoặc float) sang RGB uint8."""
     if img_bgr.dtype == np.uint8:
         img_u8 = img_bgr
     else:
         scale = 255.0 if float(np.max(img_bgr)) <= 1.0 else 1.0
         img_u8 = np.clip(img_bgr * scale, 0, 255).astype(np.uint8)
+    return cv2.cvtColor(img_u8, cv2.COLOR_BGR2RGB)
 
-    img_rgb = cv2.cvtColor(img_u8, cv2.COLOR_BGR2RGB)
+
+def extract_clip_image_embedding(img_bgr: np.ndarray) -> np.ndarray:
+    """Trích xuất vector đặc trưng ảnh CLIP 1D float32 đã chuẩn hóa L2."""
+    img_bgr = _validate_bgr_image(img_bgr, "CLIP")
+    model, preprocess, _, device, torch, pil_image = _load_clip_components()
+
+    img_rgb = _bgr_to_uint8_rgb(img_bgr)
     pil_img = pil_image.fromarray(img_rgb)
     image_tensor = preprocess(pil_img).unsqueeze(0).to(device)
 
@@ -139,3 +176,88 @@ def extract_clip_text_embedding(text: str) -> np.ndarray:
         features = model.encode_text(tokens)
     vec = features.squeeze(0).detach().cpu().numpy()
     return _l2_normalize_1d(vec)
+
+
+def _import_dinov2_dependencies() -> Tuple[Any, Any, Any]:
+    """Lazy import các thư viện chạy DINOv2; ném RuntimeError nếu chưa cài đặt."""
+    try:
+        torch = importlib.import_module("torch")
+        timm = importlib.import_module("timm")
+        pil_image = importlib.import_module("PIL.Image")
+    except Exception as exc:
+        raise RuntimeError(_DINOV2_INSTALL_HINT) from exc
+
+    if torch is None or timm is None or pil_image is None:
+        raise RuntimeError(_DINOV2_INSTALL_HINT)
+    return torch, timm, pil_image
+
+
+def _load_dinov2_components(
+    model_name: str = DEFAULT_DINOV2_MODEL,
+) -> Tuple[Any, Any, str, Any, Any]:
+    """Nạp và cache mô hình DINOv2 cùng transform tiền xử lý."""
+    torch, timm, pil_image = _import_dinov2_dependencies()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    cache_key = (model_name, device)
+
+    with _CACHE_LOCK:
+        cached = _DINOV2_MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            model, preprocess, cached_device = cached
+            return model, preprocess, cached_device, torch, pil_image
+
+        model = timm.create_model(model_name, pretrained=True, num_classes=0).to(device)
+        model.eval()
+        data_config = timm.data.resolve_model_data_config(model)
+        preprocess = timm.data.create_transform(**data_config, is_training=False)
+        _DINOV2_MODEL_CACHE[cache_key] = (model, preprocess, device)
+        return model, preprocess, device, torch, pil_image
+
+
+def extract_dinov2_embedding(
+    img_bgr: np.ndarray,
+    model_name: str = DEFAULT_DINOV2_MODEL,
+) -> np.ndarray:
+    """Trích xuất vector đặc trưng ảnh DINOv2 1D float32 đã chuẩn hóa L2."""
+    img_bgr = _validate_bgr_image(img_bgr, "DINOv2")
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("Tên mô hình DINOv2 không được rỗng.")
+
+    model, preprocess, device, torch, pil_image = _load_dinov2_components(model_name.strip())
+    img_rgb = _bgr_to_uint8_rgb(img_bgr)
+    pil_img = pil_image.fromarray(img_rgb)
+    image_tensor = preprocess(pil_img).unsqueeze(0).to(device)
+
+    with torch.no_grad():
+        features = model(image_tensor)
+    vec = features.squeeze(0).detach().cpu().numpy()
+    return _l2_normalize_1d(vec)
+
+
+def extract_composed_query_embedding(
+    img_bgr: np.ndarray,
+    text: str,
+    alpha: float = 0.5,
+) -> np.ndarray:
+    """Trích xuất vector truy vấn kết hợp Ảnh + Văn bản CLIP và chuẩn hóa L2."""
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float, np.integer, np.floating))
+        or not np.isfinite(float(alpha))
+        or not (0.0 <= float(alpha) <= 1.0)
+    ):
+        raise ValueError("Tham số alpha phải nằm trong đoạn [0.0, 1.0].")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Chuỗi văn bản chỉnh sửa không được rỗng.")
+
+    alpha_f = float(alpha)
+    v_img = np.asarray(extract_clip_image_embedding(img_bgr), dtype=np.float32).reshape(-1)
+    v_txt = np.asarray(extract_clip_text_embedding(text), dtype=np.float32).reshape(-1)
+    if v_img.shape != v_txt.shape:
+        raise ValueError("Vector ảnh và văn bản CLIP không cùng số chiều.")
+
+    combined = ((1.0 - alpha_f) * v_img + alpha_f * v_txt).astype(np.float32)
+    norm = float(np.linalg.norm(combined))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        return np.zeros_like(combined, dtype=np.float32)
+    return (combined / norm).astype(np.float32)
