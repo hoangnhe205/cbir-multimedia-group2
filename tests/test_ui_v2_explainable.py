@@ -31,7 +31,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import app  # noqa: E402
-from core.indexing.indexer import FaissIndexer  # noqa: E402
+from core.indexing.indexer import FaissIndexer, MultiIndexLateFusion  # noqa: E402
+from scripts.build_index import build_offline_index  # noqa: E402
 
 APP_PATH = ROOT / "app.py"
 TIMEOUT_S = 60
@@ -97,7 +98,131 @@ class TestV2GracefulFallbacks(unittest.TestCase):
             )
             self.assertFalse(ok)
             self.assertIsNone(cls)
-            self.assertTrue(len(msg) > 0)
+            self.assertIn("MultiIndexLateFusion", msg)
+            self.assertIn("cbir_hsv.faiss", msg)
+            self.assertIn("cbir_lbp.faiss", msg)
+            self.assertIn("cbir_hog.faiss", msg)
+
+    def test_late_fusion_integration_with_multi_index_late_fusion(self):
+        """Tích hợp thực tế: build 3 chỉ mục late fusion thật và gọi qua app.py -> MultiIndexLateFusion."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            meta_file = tmp / "metadata.pkl"
+            summary = build_offline_index(
+                dataset_dir=app.SAMPLE_IMAGES_DIR,
+                index_path=tmp / "cbir.faiss",
+                metadata_path=meta_file,
+                mode="late",
+            )
+            self.assertGreaterEqual(summary["total_indexed"], 3)
+
+            late_files = {
+                "hsv": tmp / "cbir_hsv.faiss",
+                "lbp": tmp / "cbir_lbp.faiss",
+                "hog": tmp / "cbir_hog.faiss",
+            }
+            for path in late_files.values():
+                self.assertTrue(path.exists(), f"Thiếu file chỉ mục {path.name}")
+
+            ok, msg, late_cls = app.check_late_fusion_availability(
+                index_files=late_files,
+                metadata_file=meta_file,
+            )
+            self.assertTrue(ok, msg)
+            self.assertIs(late_cls, MultiIndexLateFusion)
+
+            sample_red = app.SAMPLE_IMAGES_DIR / "sample_red.png"
+            img_rgb = app.load_and_preprocess_image(sample_red, filename=sample_red.name)
+
+            fake_state: dict = {}
+            with mock.patch.object(app.st, "session_state", fake_state):
+                results = app._run_late_fusion_search(
+                    late_cls=late_cls,
+                    img_rgb=img_rgb,
+                    weights_raw=(0.8, 0.1, 0.1),
+                    top_k=3,
+                    index_files=late_files,
+                    metadata_file=meta_file,
+                )
+                cached_indexer = fake_state.get("late_fusion_indexer")
+                self.assertIsInstance(cached_indexer, MultiIndexLateFusion)
+
+                results_reweighted = app._run_late_fusion_search(
+                    late_cls=late_cls,
+                    img_rgb=img_rgb,
+                    weights_raw=(0.2, 0.4, 0.4),
+                    top_k=3,
+                    index_files=late_files,
+                    metadata_file=meta_file,
+                )
+                self.assertIs(fake_state.get("late_fusion_indexer"), cached_indexer)
+
+            self.assertEqual(len(results), 3)
+            self.assertEqual(len(results_reweighted), 3)
+            scores = [item["score"] for item in results]
+            self.assertEqual(scores, sorted(scores, reverse=True))
+            for item in results:
+                self.assertEqual(set(item.keys()), {"image_id", "image_path", "label", "score"})
+                self.assertGreaterEqual(item["score"], -1.0)
+                self.assertLessEqual(item["score"], 1.0)
+            self.assertEqual(results[0]["label"], "red")
+            self.assertGreaterEqual(results[0]["score"], 0.99)
+
+    def test_late_fusion_compat_fallback_for_legacy_late_fusion_indexer(self):
+        """Giữ tương thích ngược nếu môi trường chỉ cung cấp lớp `LateFusionIndexer`."""
+
+        class DummyLateFusionIndexer:
+            def __init__(self):
+                self.loaded_paths = None
+
+            def load_indexes(self, hsv_index_path, lbp_index_path, hog_index_path, metadata_path):
+                self.loaded_paths = (hsv_index_path, lbp_index_path, hog_index_path, metadata_path)
+
+            def search(self, query_vectors, weights, top_k=10):
+                return [
+                    {
+                        "image_id": 0,
+                        "image_path": "dummy.png",
+                        "label": "red",
+                        "score": 0.95,
+                    }
+                ][:top_k]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            late_files = {
+                "hsv": tmp / "cbir_hsv.faiss",
+                "lbp": tmp / "cbir_lbp.faiss",
+                "hog": tmp / "cbir_hog.faiss",
+            }
+            meta_file = tmp / "metadata.pkl"
+            for path in (*late_files.values(), meta_file):
+                path.write_bytes(b"placeholder")
+
+            fake_module = types.SimpleNamespace(LateFusionIndexer=DummyLateFusionIndexer)
+            with mock.patch.object(app, "indexer_module", fake_module):
+                ok, _, late_cls = app.check_late_fusion_availability(
+                    index_files=late_files,
+                    metadata_file=meta_file,
+                )
+            self.assertTrue(ok)
+            self.assertIs(late_cls, DummyLateFusionIndexer)
+
+            sample_red = app.SAMPLE_IMAGES_DIR / "sample_red.png"
+            img_rgb = app.load_and_preprocess_image(sample_red, filename=sample_red.name)
+            fake_state: dict = {}
+            with mock.patch.object(app.st, "session_state", fake_state):
+                results = app._run_late_fusion_search(
+                    late_cls=late_cls,
+                    img_rgb=img_rgb,
+                    weights_raw=(0.4, 0.3, 0.3),
+                    top_k=1,
+                    index_files=late_files,
+                    metadata_file=meta_file,
+                )
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0]["label"], "red")
+            self.assertIsInstance(fake_state["late_fusion_indexer"], DummyLateFusionIndexer)
 
     def test_clip_unavailable_without_import_error(self):
         with tempfile.TemporaryDirectory() as tmpdir:

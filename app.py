@@ -288,18 +288,28 @@ def check_late_fusion_availability(
     index_files: Optional[Dict[str, Path]] = None,
     metadata_file: Optional[Path] = None,
 ) -> Tuple[bool, str, Optional[Any]]:
-    """Kiểm tra động `LateFusionIndexer` và 3 file `.faiss` riêng (HSV, LBP, HOG)."""
-    late_cls = getattr(indexer_module, "LateFusionIndexer", None)
+    """Kiểm tra động `MultiIndexLateFusion` (hoặc `LateFusionIndexer`) và 3 file `.faiss` riêng (HSV, LBP, HOG)."""
+    late_cls = getattr(indexer_module, "MultiIndexLateFusion", None)
+    if late_cls is None:
+        late_cls = getattr(indexer_module, "LateFusionIndexer", None)
     files = index_files or LATE_FUSION_INDEX_FILES
-    meta_path = metadata_file or METADATA_FILE
+    meta_path = Path(metadata_file or METADATA_FILE)
 
-    missing_files = [path.name for path in files.values() if not path.exists()]
+    missing_files: List[str] = []
+    for key in ("hsv", "lbp", "hog"):
+        path_val = files.get(key)
+        if path_val is None:
+            missing_files.append(f"cbir_{key}.faiss")
+        elif not Path(path_val).exists():
+            missing_files.append(Path(path_val).name)
+
     if late_cls is None:
         return (
             False,
-            "Chế độ **Dynamic Late Fusion (v2.0)** chưa sẵn sàng vì lớp `LateFusionIndexer` "
-            "trong `core/indexing/indexer.py` chưa được merge từ nhánh `feat/v2-late-fusion-ann`. "
-            "Vui lòng chuyển về chế độ **Thủ công (Early Fusion - v1.0)** hoặc hoàn tất merge.",
+            "Chế độ **Dynamic Late Fusion (v2.0)** chưa sẵn sàng vì lớp `MultiIndexLateFusion` "
+            "(hoặc `LateFusionIndexer`) trong `core/indexing/indexer.py` chưa được merge từ nhánh "
+            "`feat/v2-late-fusion-ann`. Vui lòng chuyển về chế độ **Thủ công (Early Fusion - v1.0)** "
+            "hoặc hoàn tất merge.",
             None,
         )
     if missing_files or not meta_path.exists():
@@ -307,10 +317,11 @@ def check_late_fusion_availability(
         if not meta_path.exists():
             missing_all.append(meta_path.name)
         missing_str = ", ".join(f"`{name}`" for name in missing_all)
+        cls_name = getattr(late_cls, "__name__", "MultiIndexLateFusion")
         return (
             False,
-            f"Đã phát hiện `LateFusionIndexer` nhưng thiếu file chỉ mục trong `data/index/`: {missing_str}. "
-            "Hãy chạy `python -m scripts.build_index` với tùy chọn Late Fusion để tạo đủ 3 file "
+            f"Đã phát hiện `{cls_name}` nhưng thiếu file chỉ mục **Late Fusion** trong `data/index/`: {missing_str}. "
+            "Hãy chạy `python -m scripts.build_index --mode late` để tạo đủ 3 file "
             "`cbir_hsv.faiss`, `cbir_lbp.faiss`, `cbir_hog.faiss`.",
             None,
         )
@@ -366,33 +377,87 @@ def _run_late_fusion_search(
     img_rgb: np.ndarray,
     weights_raw: Tuple[float, float, float],
     top_k: int,
+    index_files: Optional[Dict[str, Path]] = None,
+    metadata_file: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Thực thi tìm kiếm Dynamic Late Fusion khi module v2.0 và 3 file chỉ mục đã sẵn sàng."""
+    """Thực thi tìm kiếm Dynamic Late Fusion khi module v2.0 và 3 file chỉ mục đã sẵn sàng.
+
+    Ưu tiên gọi đúng giao diện của `MultiIndexLateFusion` (`load_indices` và `search_late_fusion`),
+    đồng thời giữ tương thích với `LateFusionIndexer` (`load_indexes`/`load_index` và `search`).
+    """
     norm_weights = validate_weights(weights_raw)
     hsv_vec = color_module.extract_hsv_histogram(img_rgb)
     lbp_vec = texture_module.extract_lbp_features(img_rgb)
     hog_vec = shape_module.extract_hog_features(img_rgb)
 
-    late_indexer = st.session_state.get("late_fusion_indexer")
-    if late_indexer is None:
-        late_indexer = late_cls()
-        if hasattr(late_indexer, "load_indexes"):
-            late_indexer.load_indexes(
-                hsv_index_path=LATE_FUSION_INDEX_FILES["hsv"],
-                lbp_index_path=LATE_FUSION_INDEX_FILES["lbp"],
-                hog_index_path=LATE_FUSION_INDEX_FILES["hog"],
-                metadata_path=METADATA_FILE,
-            )
-        elif hasattr(late_indexer, "load_index"):
-            late_indexer.load_index(INDEX_DIR, METADATA_FILE)
-        st.session_state["late_fusion_indexer"] = late_indexer
+    files = index_files or LATE_FUSION_INDEX_FILES
+    hsv_path = Path(files["hsv"])
+    lbp_path = Path(files["lbp"])
+    hog_path = Path(files["hog"])
+    meta_path = Path(metadata_file or METADATA_FILE)
+    cache_key = (
+        late_cls,
+        str(hsv_path.resolve()),
+        str(lbp_path.resolve()),
+        str(hog_path.resolve()),
+        str(meta_path.resolve()),
+    )
 
-    search_fn = getattr(late_indexer, "search")
+    late_indexer = st.session_state.get("late_fusion_indexer")
+    cached_key = st.session_state.get("late_fusion_indexer_key")
+    if late_indexer is None or (cached_key is not None and cached_key != cache_key):
+        late_indexer = late_cls()
+        if callable(getattr(late_indexer, "load_indices", None)):
+            late_indexer.load_indices(
+                hsv_index_path=hsv_path,
+                lbp_index_path=lbp_path,
+                hog_index_path=hog_path,
+                metadata_path=meta_path,
+            )
+        elif callable(getattr(late_indexer, "load_indexes", None)):
+            late_indexer.load_indexes(
+                hsv_index_path=hsv_path,
+                lbp_index_path=lbp_path,
+                hog_index_path=hog_path,
+                metadata_path=meta_path,
+            )
+        elif callable(getattr(late_indexer, "load_index", None)):
+            late_indexer.load_index(hsv_path.parent, meta_path)
+        else:
+            raise CBIRError(
+                f"Lớp `{type(late_indexer).__name__}` không cung cấp phương thức nạp chỉ mục Late Fusion."
+            )
+        st.session_state["late_fusion_indexer"] = late_indexer
+        st.session_state["late_fusion_indexer_key"] = cache_key
+
+    search_late_fn = getattr(late_indexer, "search_late_fusion", None)
+    if callable(search_late_fn):
+        return search_late_fn(
+            query_hsv=hsv_vec,
+            query_lbp=lbp_vec,
+            query_hog=hog_vec,
+            weights=norm_weights,
+            top_k=top_k,
+        )
+
+    search_fn = getattr(late_indexer, "search", None)
+    if not callable(search_fn):
+        raise CBIRError(
+            f"Lớp `{type(late_indexer).__name__}` không cung cấp phương thức tìm kiếm Late Fusion."
+        )
     sig = inspect.signature(search_fn)
     params = sig.parameters
     if "query_vectors" in params:
         return search_fn(
             query_vectors={"hsv": hsv_vec, "lbp": lbp_vec, "hog": hog_vec},
+            weights=norm_weights,
+            top_k=top_k,
+        )
+    if {"query_hsv", "query_lbp", "query_hog"}.issubset(params):
+        return search_fn(
+            query_hsv=hsv_vec,
+            query_lbp=lbp_vec,
+            query_hog=hog_vec,
             weights=norm_weights,
             top_k=top_k,
         )
@@ -541,6 +606,7 @@ def _init_session_state() -> None:
     defaults: Dict[str, Any] = {
         "indexer": None,
         "late_fusion_indexer": None,
+        "late_fusion_indexer_key": None,
         "clip_indexer": None,
         "is_real_index": False,
         "index_status_detail": "",
@@ -603,6 +669,7 @@ def _load_or_refresh_indexer(force_reload: bool = False) -> FaissIndexer:
         st.session_state["indexer"] = indexer
         if force_reload:
             st.session_state["late_fusion_indexer"] = None
+            st.session_state["late_fusion_indexer_key"] = None
             st.session_state["clip_indexer"] = None
     return st.session_state["indexer"]
 
