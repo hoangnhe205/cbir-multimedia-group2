@@ -1,0 +1,6 @@
+# Optional Deep Learning dependencies for CLIP & DINOv2 semantic search (v2.0)
+# Install with: pip install -r requirements-dl.txt
+torch>=2.1.0
+open-clip-torch>=2.24.0
+timm>=0.9.16
+Pillow>=10.2.0
