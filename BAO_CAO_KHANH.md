@@ -5,150 +5,78 @@
 - **Họ và tên:** Lê Duy Khánh
 - **MSSV:** `2351160532`
 - **Đề tài:** Hệ thống CBIR đa đặc trưng và phản hồi tương tác
-- **Phạm vi được giao:** Lập chỉ mục, tìm kiếm vector FAISS và script lập chỉ mục offline.
-- **Nhánh làm việc:** `khanh-65httt`
+- **Phạm vi phụ trách:** `core/indexing/indexer.py`, `scripts/build_index.py`, `tests/test_faiss_indexing.py`, `tests/test_khanh_indexing.py`.
+- **Nhánh làm việc:** `khanh-65httt` (Đợt 1), `feat/v2-late-fusion-ann` (Đợt 2 & hoàn thiện lõi Đợt 3).
 
-## 1. Mục tiêu
+## 1. Tổng hợp hạng mục đã hoàn thành
 
-Xây dựng luồng chuyển các vector đặc trưng ảnh thành một index có thể lưu trữ và nạp lại, đồng thời cho phép tìm ảnh gần nhất theo vector truy vấn. Hệ thống lưu metadata song song với index để ánh xạ kết quả FAISS về ảnh và nhãn ban đầu.
+### Đợt 1 (`v1.0`) — Hoàn thành
+- `FaissIndexer` với `IndexFlatIP` (Cosine Similarity trên vector L2-normalized), `build_index`, `save_index`, `load_index`, `search`, `get_vector_by_id`, `get_total_images`.
+- Script offline `scripts/build_index.py` quét đệ quy JPG/JPEG/PNG, bỏ qua ảnh lỗi `CBIRError`, sinh `cbir.faiss` và `metadata.pkl`.
+- Chế độ dự phòng 6 ảnh mẫu (`data/sample_images/`) khi chưa có file `.faiss` để `app.py` và kiểm thử UI (`tests/test_ui_ac03.py`) chạy ổn định ngay khi clone mới.
 
-Theo hợp đồng của dự án, mỗi vector có `2302` chiều, kiểu `float32`, được chuẩn hóa L2. Index sử dụng `faiss.IndexFlatIP`; với vector đã chuẩn hóa, inner product tương ứng cosine similarity.
+### Đợt 2 (`v2.0` - Phần 1) — Hoàn thành
+- **HNSW (`IndexHNSWFlat`):** tham số `index_type="hnsw"`, `hnsw_m`, `ef_search`, `ef_construction`; `load_index()` tự nhận diện lại `index_type` và đồng bộ `ef_search`/`ef_construction`.
+- **Dynamic Late Fusion (`MultiIndexLateFusion`):** nạp 3 chỉ mục riêng (`cbir_hsv.faiss`, `cbir_lbp.faiss`, `cbir_hog.faiss`), kiểm tra đồng bộ metadata, **cache ma trận vector đã chuẩn hóa ngay khi nạp** để kéo slider trọng số thời gian thực.
+- **Chiều động & CLIP lazy:** `dimension=None` tự nhận chiều khi build/load (`cbir_clip.faiss`); `build_offline_index` hỗ trợ `--mode early|late|clip|all` và **fail-fast** trước vòng lặp nếu thiếu `core.features.deep`.
 
-## 2. Tệp phụ trách
+### Đợt 3 (`v2.0` - Phần 2) — Hoàn thành phần lõi & benchmark trên `Corel-1K`
+- **Thêm / Xóa tăng dần (Incremental Add / Delete):**
+  - `FaissIndexer.add_vectors(vectors, metadata)` và `remove_by_ids(image_ids)`: dùng `remove_ids` trực tiếp trên `IndexFlatIP`; dùng `reset()` + `add()` giữ codebook đã train trên `IndexIVFPQ` để không lệch ID; rebuild từ vector còn lại trên `IndexHNSWFlat` (vì FAISS không hỗ trợ `remove_ids` trên HNSW).
+  - `MultiIndexLateFusion.add_vectors(...)` và `remove_by_ids(...)`: đồng bộ cả 3 nhánh HSV/LBP/HOG và cache vector.
+  - Cờ CLI `--append` trong `scripts/build_index.py` để nối thêm ảnh mới mà bỏ qua đường dẫn đã lập chỉ mục.
+- **Lọc theo metadata (Metadata Filtering):** tham số tùy chọn `labels` và `path_prefix` trên `FaissIndexer.search()` và `MultiIndexLateFusion.search_late_fusion()`; chuẩn hóa đường dẫn `/` để đồng nhất Windows/Linux; tự mở rộng `candidate_k` khi lọc hậu kỳ để không thiếu kết quả.
+- **Chỉ mục nén `IndexIVFPQ`:**
+  - Hỗ trợ `index_type="ivfpq"` với `nlist`, `pq_m`, `pq_nbits`, `nprobe`; kiểm tra `ntotal >= nlist`.
+  - **Zero-padding tự động** lên bội số của `pq_m` (bắt buộc vì `FUSED_DIM = 2302 = 2 × 1151` và `TEXTURE_DIM = 26 = 2 × 13` không chia hết cho `pq_m = 8/16/32`). Zero-padding giữ nguyên giá trị Inner Product / Cosine.
+  - Lưu kèm vector gốc `*.vectors.npy` (đã thêm `data/index/*.npy` vào `.gitignore`) để `get_vector_by_id()` (Rocchio) và re-ranking chính xác không bị sai số do nén mất mát.
+- **Re-ranking 2 tầng:** tham số tùy chọn `rerank=True`, `rerank_factor=10` (hoặc `candidate_k`) trên `FaissIndexer.search()` để lọc thô ANN ở tầng 1 và xếp hạng lại bằng exact cosine trên vector gốc ở tầng 2.
 
-| Tệp | Trách nhiệm |
-| --- | --- |
-| `core/indexing/indexer.py` | Xây dựng, lưu, nạp, truy vấn index FAISS; ánh xạ kết quả và phục hồi vector theo `image_id`. |
-| `scripts/build_index.py` | Quét thư mục dữ liệu, trích xuất vector, tạo metadata và gọi indexer để lưu index offline. |
-
-## 3. Thiết kế và xử lý
-
-### 3.1. `FaissIndexer`
-
-#### Khởi tạo
-
-`FaissIndexer(dimension=FUSED_DIM)` mặc định dùng số chiều đặc trưng ghép của dự án. Số chiều được lưu trong instance để dùng thống nhất khi xây dựng, nạp và truy vấn index.
-
-#### Xây dựng index
-
-`build_index(vectors, metadata)` thực hiện các bước:
-
-1. Kiểm tra đầu vào là ma trận 2 chiều, có đúng số cột bằng `dimension`, và số metadata khớp với số vector.
-2. Từ chối ma trận có `NaN` hoặc giá trị vô cực.
-3. Chuyển ma trận sang dạng C-contiguous `float32`, chuẩn hóa từng hàng theo L2. Vector zero được giữ nguyên để tránh chia cho 0.
-4. Kiểm tra mỗi metadata có `image_path` và `label`; chuẩn hóa `image_id` thành số nguyên và từ chối ID trùng.
-5. Tạo `faiss.IndexFlatIP(dimension)` và thêm các vector vào index.
-
-Metadata được lưu theo đúng thứ tự hàng FAISS. ID không có sẵn sẽ nhận giá trị bằng vị trí hàng.
-
-#### Tìm kiếm
-
-`search(query_vector, top_k)` kiểm tra shape, giá trị hữu hạn và `top_k` dương; chuẩn hóa truy vấn L2 rồi gọi FAISS để lấy điểm và vị trí hàng. Số kết quả thực tế không vượt quá số vector trong index. Mỗi vị trí được ánh xạ về metadata và trả thành:
-
-```text
-{
-  "image_id": int,
-  "image_path": str,
-  "label": str,
-  "score": float
-}
-```
-
-Điểm được giới hạn trong `[-1.0, 1.0]` để tránh sai số dấu phẩy động tạo giá trị hơi vượt miền cosine similarity.
-
-#### Lưu và nạp
-
-- `save_index(index_path, metadata_path)` tạo thư mục cha nếu cần, ghi index bằng `faiss.write_index` và tuần tự hóa metadata bằng `pickle`.
-- `load_index(index_path, metadata_path)` kiểm tra hai file tồn tại, sau đó đọc index và metadata.
-- Khi nạp, hệ thống xác nhận số chiều, metric là inner product, số metadata bằng số vector, các trường bắt buộc tồn tại và `image_id` không trùng.
-- Lỗi thiếu file dùng `IndexNotFoundError`; lỗi lệch chiều dùng `IndexDimensionMismatchError`; lỗi dữ liệu hoặc đọc/ghi được báo qua `CBIRError`.
-
-#### Phục vụ phản hồi Rocchio
-
-`get_vector_by_id(image_id)` tìm hàng metadata tương ứng rồi gọi `index.reconstruct(row)` để trả lại vector đã lưu. Hàm này giúp tầng phản hồi lấy vector của ảnh Relevant/Irrelevant. `get_total_images()` trả số vector trong index.
-
-Khi chưa có index thật, lớp vẫn giữ fallback danh mục ảnh mẫu và kết quả mock để giao diện có thể mở. Chế độ này không thay cho tìm kiếm FAISS thật.
-
-### 3.2. Script lập chỉ mục offline
-
-`build_offline_index(dataset_dir, index_path, metadata_path, weights)`:
-
-1. Xác nhận thư mục dữ liệu tồn tại và chuẩn hóa bộ trọng số.
-2. Quét đệ quy các file JPG/JPEG/PNG theo thứ tự ổn định.
-3. Với từng ảnh, gọi `load_and_preprocess_image()` và `extract_all_features()`.
-4. Nếu các module ảnh ném `CBIRError`, ghi cảnh báo, tăng `skipped` và tiếp tục ảnh sau.
-5. Gán `image_id` liên tiếp cho ảnh được lập chỉ mục. Nếu ảnh ở thư mục lớp con thì dùng tên thư mục đó làm `label`; ảnh nằm trực tiếp trong dataset root dùng phần cuối tên file sau dấu gạch dưới.
-6. Ghép vector thành ma trận `float32`, gọi `build_index()` và lưu index/metadata.
-7. Nếu không có ảnh hợp lệ, vẫn tạo và lưu index rỗng đúng chiều.
-
-Kết quả hàm trả về số ảnh thành công, số ảnh bỏ qua và đường dẫn hai file đầu ra.
-
-## 4. Cách chạy
-
-### Cài thư viện
-
-Nếu chưa cài dependency:
+## 2. Cách chạy CLI
 
 ```powershell
-python -m pip install -r requirements.txt
+# Early fusion (mặc định)
+python -m scripts.build_index --dataset data/full_dataset/Corel-1K --index-out data/index/cbir.faiss --meta-out data/index/metadata.pkl
+
+# Late fusion (HSV/LBP/HOG riêng) + HNSW
+python -m scripts.build_index --dataset data/full_dataset/Corel-1K --mode late --index-type hnsw
+
+# Chỉ mục nén IVFPQ (kèm file vector gốc .vectors.npy)
+python -m scripts.build_index --dataset data/full_dataset/Corel-1K --index-type ivfpq --nlist 16 --pq-m 16 --pq-nbits 8 --nprobe 8
+
+# Nối thêm ảnh mới vào chỉ mục sẵn có
+python -m scripts.build_index --dataset data/new_images --append
 ```
 
-### Lập chỉ mục ảnh mẫu
+## 3. Kiểm thử & CI
 
-```powershell
-python -m scripts.build_index `
-  --dataset data/sample_images `
-  --index-out data/index/cbir.faiss `
-  --meta-out data/index/metadata.pkl
-```
+- Cập nhật `.github/workflows/ci-tests.yml` để luồng `4. Khanh (FAISS Indexing)` chạy cả `tests/test_khanh_indexing.py` và `tests/test_faiss_indexing.py`.
+- Kết quả chạy cục bộ:
+  - `python -m unittest tests/test_khanh_indexing.py tests/test_faiss_indexing.py -v`: **24/24 OK** (`0.089s`).
+  - `python -m pytest -q`: **78 passed, 61 subtests passed** (`4.75s`).
 
-Kết quả kiểm thử: `total_indexed: 6`, `skipped: 0`.
+Bao phủ kiểm thử: fallback 6 ảnh mẫu khi chưa có `.faiss`, Flat/HNSW/IVFPQ build–save–load (tự nhận diện `index_type` & chiều động), padding `2302 → 2304`, sidecar `.vectors.npy`, re-ranking 2 tầng khớp exact cosine, metadata filter (`labels` / `path_prefix` Windows & POSIX), add/remove đồng bộ trên Flat/HNSW/IVFPQ và `MultiIndexLateFusion`, fail-fast khi thiếu `core.features.deep`, `--append`.
 
-### Lập chỉ mục Corel-1K
+## 4. Kết quả Benchmark thực tế trên `Corel-1K` (1.000 ảnh, 100 truy vấn ngẫu nhiên, `top_k=10`)
 
-```powershell
-python -m scripts.build_index `
-  --dataset data/full_dataset/Corel-1K `
-  --index-out data/index/cbir.faiss `
-  --meta-out data/index/metadata.pkl
-```
+- **Build Early (`flat`):** `24.76s` (`total_indexed=1000`, `skipped=0`), `cbir.faiss = 9,208,045 B`.
+- **Build Late (`flat`):** `23.37s` (`total_indexed=1000`, `skipped=0`):
+  - `cbir_hsv.faiss`: `2,048,045 B`
+  - `cbir_lbp.faiss`: `104,045 B`
+  - `cbir_hog.faiss`: `7,056,045 B`
+  - `metadata.pkl`: `68,285 B`
 
-Lệnh này ghi đè index mẫu ở hai đường dẫn mặc định. Để giữ riêng index thử nghiệm:
+| Chế độ | Build index | Kích thước file `.faiss` (+ phụ) | Latency avg | Latency p95 | Recall@10 vs Flat |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Flat (`IndexFlatIP`)** | — | `9,208,045 B` | `0.302 ms` | `0.397 ms` | `1.000` |
+| **HNSW (`M=32, efSearch=64`)** | `0.25s` | `9,479,682 B` | `0.241 ms` | `0.367 ms` | `1.000` |
+| **IVFPQ (`nlist=16, pq_m=16, nprobe=8`, no rerank)** | `0.19s` | `2,531,060 B` (`+ 9,208,128 B .vectors.npy`) | `0.181 ms` | `0.250 ms` | `0.693` |
+| **IVFPQ + Re-rank (`10x` = 100 ứng viên)** | `0.19s` | (nt) | `0.813 ms` | `0.967 ms` | **`0.995`** |
+| **Late Fusion (`MultiIndexLateFusion`, cached)** | — | `9,208,135 B` (3 file) | `4.794 ms` | `5.216 ms` | — |
 
-```powershell
-python -m scripts.build_index `
-  --dataset data/full_dataset/Corel-1K `
-  --index-out data/index/corel-1k.faiss `
-  --meta-out data/index/corel-1k-metadata.pkl
-```
+Toàn bộ chế độ đều đạt rất xa ngưỡng hiệu năng NFR01 (`< 1.000 ms`).
 
-Các file `.faiss` và `.pkl` trong `data/index/` được Git ignore; cần tạo lại trên máy khác.
+## 5. Giới hạn & việc còn phối hợp
 
-### Kiểm tra trên Streamlit
-
-Sau khi tạo index tại `data/index/cbir.faiss` và `data/index/metadata.pkl`, chạy:
-
-```powershell
-python -m streamlit run app.py
-```
-
-Ở sidebar, xác nhận `Chế độ chỉ mục: FAISS Index (Thực tế)` và đúng số lượng ảnh, sau đó chọn ảnh truy vấn và nhấn nút tìm kiếm. Nếu index được tạo sau khi app đã mở, khởi động lại app để session nạp file mới.
-
-## 5. Kiểm thử và kết quả
-
-| Kiểm thử | Kết quả |
-| --- | --- |
-| Tìm kiếm bằng vector thử nghiệm 3 chiều | Vector gần nhất được xếp hạng đầu; điểm khớp vector đơn vị bằng `1.0`. |
-| Lưu/nạp lại index | Index và metadata được khôi phục; tìm kiếm, số lượng ảnh và `get_vector_by_id()` hoạt động sau khi nạp. |
-| Index ảnh mẫu | Lập chỉ mục thành công 6 ảnh, bỏ qua 0 ảnh; nạp lại và truy vấn được 6 kết quả. |
-| Corel-1K | Lập chỉ mục thành công 1.000 ảnh, bỏ qua 0 ảnh; 10 nhãn (`africans`, `beaches`, `buildings`, `buses`, `dinosaurs`, `elephants`, `flowers`, `food`, `horses`, `mountains`), mỗi nhãn 100 ảnh. |
-| Dataset rỗng | Tạo/nạp được index rỗng; truy vấn trả danh sách rỗng. |
-| Đầu vào lỗi | Vector sai chiều, chứa `NaN`, hoặc thiếu file index bị từ chối bằng ngoại lệ chuẩn. |
-| Kiểm tra tĩnh | Pylance không báo diagnostic trên hai module phụ trách; `git diff --check` đạt. |
-
-## 6. Giới hạn và lưu ý
-
-- `core/image_utils.py` và các module trích xuất/ghép đặc trưng hiện còn mock. Vì vậy, kết quả lập index 1.000 ảnh xác nhận được pipeline FAISS, metadata, nhãn và lưu/nạp; chưa chứng minh được hệ thống phân biệt nội dung ảnh thật. Các vector hiện tại có thể giống nhau và tạo điểm số hòa.
-- Script bỏ qua lỗi nghiệp vụ được các module upstream báo dưới dạng `CBIRError`. Việc nhận diện thực tế ảnh hỏng phụ thuộc vào phần triển khai tiền xử lý ảnh.
-- `IndexFlatIP` tìm kiếm chính xác bằng cách so sánh truy vấn với toàn bộ vector; chưa có benchmark hiệu năng NFR01 trên máy đích.
-- Thông báo CLI dùng ký tự ASCII để tránh lỗi encoding trên Windows PowerShell dùng code page không hỗ trợ tiếng Việt.
+- **Chưa benchmark trên `Corel-10K`:** tập ảnh lớn `Corel-10K` chưa có sẵn trong workspace nên mới đo trên `Corel-1K` (với `pq_nbits=8`, FAISS cũng khuyến nghị tập train lớn hơn 256 điểm/cụm để đạt chất lượng lượng tử hóa tốt nhất).
+- **Tích hợp CLIP & UI:** cần `core/features/deep.py` (Triệu Thị Tuyết Mai) cung cấp `extract_clip_features(image_rgb)` để build `cbir_clip.faiss`, và tích hợp `MultiIndexLateFusion`/filter/re-rank vào `app.py` (Nguyễn Việt Hoàng).
