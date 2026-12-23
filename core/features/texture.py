@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 from skimage.color import rgb2gray
 from skimage.feature import local_binary_pattern
@@ -62,3 +63,43 @@ def extract_lbp_features(
         raise
     except Exception as exc:
         raise FeatureExtractionError("Không thể trích xuất đặc trưng LBP.") from exc
+
+
+def visualize_lbp(
+    img_bgr: np.ndarray,
+    num_points: int = 24,
+    radius: int = 3,
+) -> np.ndarray:
+    """Trả về ảnh bản đồ kết cấu Uniform LBP chuẩn hóa trực quan dạng RGB uint8 (H, W, 3)."""
+    img_bgr = _validate_rgb_image(img_bgr, "LBP")
+    if (
+        isinstance(num_points, bool)
+        or not isinstance(num_points, (int, np.integer))
+        or num_points <= 0
+        or isinstance(radius, bool)
+        or not isinstance(radius, (int, np.integer))
+        or radius <= 0
+    ):
+        raise FeatureExtractionError("num_points và radius của LBP phải là số nguyên dương.")
+
+    try:
+        if img_bgr.dtype == np.uint8:
+            img_u8 = img_bgr
+        else:
+            scale = 255.0 if float(np.max(img_bgr)) <= 1.0 else 1.0
+            img_u8 = np.clip(img_bgr * scale, 0, 255).astype(np.uint8)
+        gray_u8 = cv2.cvtColor(img_u8, cv2.COLOR_BGR2GRAY)
+        lbp_map = local_binary_pattern(
+            gray_u8, P=int(num_points), R=int(radius), method="uniform"
+        )
+        max_val = float(np.max(lbp_map))
+        if max_val > 0.0:
+            norm_u8 = np.clip((lbp_map / max_val) * 255.0, 0, 255).astype(np.uint8)
+        else:
+            norm_u8 = np.zeros_like(gray_u8, dtype=np.uint8)
+        colored_bgr = cv2.applyColorMap(norm_u8, cv2.COLORMAP_VIRIDIS)
+        return cv2.cvtColor(colored_bgr, cv2.COLOR_BGR2RGB).astype(np.uint8)
+    except FeatureExtractionError:
+        raise
+    except Exception as exc:
+        raise FeatureExtractionError("Không thể trực quan hóa đặc trưng LBP.") from exc
