@@ -9,6 +9,7 @@ import io
 from pathlib import Path
 from typing import BinaryIO, Optional, Tuple, Union
 
+import cv2
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
@@ -151,3 +152,104 @@ def l2_normalize(vector: np.ndarray) -> np.ndarray:
     if norm > 0.0:
         return (vec / norm).astype(np.float32)
     return vec
+
+
+def is_rembg_available() -> bool:
+    """Kiểm tra xem thư viện `rembg` đã được cài đặt chưa (lazy import)."""
+    try:
+        import rembg  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def extract_foreground(
+    img_bgr: np.ndarray,
+    method: str = "grabcut",
+    crop_tight: bool = True,
+    padding: int = 8,
+    bg_color: Tuple[int, int, int] = (0, 0, 0),
+) -> np.ndarray:
+    """Tách nền và cắt gọn vật thể chính từ ảnh BGR.
+
+    Args:
+        img_bgr: Mảng ảnh BGR đầu vào, shape `(H, W, 3)`, dtype `uint8`.
+        method: Phương pháp tách nền (`"grabcut"` mặc định hoặc `"rembg"`).
+        crop_tight: Nếu `True`, cắt gọn ảnh theo bounding box vật thể + `padding`.
+        padding: Số pixel lề thêm vào quanh bounding box khi `crop_tight=True`.
+        bg_color: Màu nền thay thế `(B, G, R)`, mặc định `(0, 0, 0)`.
+
+    Returns:
+        Ảnh BGR `np.ndarray` (`uint8`, 3 kênh) đã tách nền/cắt vật thể chính.
+
+    Raises:
+        ValueError: Nếu ảnh đầu vào không hợp lệ hoặc `method` không thuộc `{"grabcut", "rembg"}`.
+        RuntimeError: Nếu chọn `method="rembg"` nhưng chưa cài đặt `rembg`.
+    """
+    if (
+        img_bgr is None
+        or not isinstance(img_bgr, np.ndarray)
+        or img_bgr.ndim != 3
+        or img_bgr.shape[2] != 3
+        or img_bgr.shape[0] == 0
+        or img_bgr.shape[1] == 0
+    ):
+        raise ValueError("Ảnh đầu vào cho extract_foreground phải là mảng BGR (H, W, 3) khác rỗng.")
+
+    if method not in {"grabcut", "rembg"}:
+        raise ValueError(f"Phương pháp '{method}' không hợp lệ. Chỉ hỗ trợ 'grabcut' hoặc 'rembg'.")
+
+    img_u8 = img_bgr if img_bgr.dtype == np.uint8 else img_bgr.astype(np.uint8)
+    h, w = img_u8.shape[:2]
+
+    if method == "rembg":
+        try:
+            import rembg
+        except Exception as exc:
+            raise RuntimeError(
+                "Thư viện 'rembg' chưa được cài đặt. Hãy cài đặt 'rembg' hoặc chuyển sang method='grabcut'."
+            ) from exc
+
+        img_rgb = cv2.cvtColor(img_u8, cv2.COLOR_BGR2RGB)
+        pil_in = Image.fromarray(img_rgb)
+        pil_out = rembg.remove(pil_in)
+        rgba = np.asarray(pil_out.convert("RGBA"), dtype=np.uint8)
+        fg_mask = rgba[:, :, 3] > 0
+    else:
+        if h < 4 or w < 4:
+            return img_u8.copy()
+
+        margin_x = max(1, int(round(w * 0.1)))
+        margin_y = max(1, int(round(h * 0.1)))
+        rect_w = max(1, w - 2 * margin_x)
+        rect_h = max(1, h - 2 * margin_y)
+        rect = (margin_x, margin_y, rect_w, rect_h)
+
+        mask = np.zeros((h, w), dtype=np.uint8)
+        bgd_model = np.zeros((1, 65), dtype=np.float64)
+        fgd_model = np.zeros((1, 65), dtype=np.float64)
+
+        try:
+            cv2.grabCut(img_u8, mask, rect, bgd_model, fgd_model, 5, cv2.GC_INIT_WITH_RECT)
+            fg_mask = (mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)
+        except cv2.error:
+            return img_u8.copy()
+
+    if not np.any(fg_mask) or int(np.sum(fg_mask)) < max(1, int(0.01 * h * w)):
+        return img_u8.copy()
+
+    result = np.empty_like(img_u8)
+    result[:, :] = np.asarray(bg_color, dtype=np.uint8)
+    result[fg_mask] = img_u8[fg_mask]
+
+    if crop_tight:
+        ys, xs = np.where(fg_mask)
+        pad = max(0, int(padding))
+        y1 = max(0, int(ys.min()) - pad)
+        y2 = min(h, int(ys.max()) + 1 + pad)
+        x1 = max(0, int(xs.min()) - pad)
+        x2 = min(w, int(xs.max()) + 1 + pad)
+        result = result[y1:y2, x1:x2]
+
+    return result
