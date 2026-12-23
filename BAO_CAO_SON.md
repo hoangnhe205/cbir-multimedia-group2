@@ -2,68 +2,76 @@
 
 - **Đề tài:** Hệ thống tìm kiếm ảnh theo nội dung (CBIR) kết hợp đa đặc trưng và phản hồi tương tác (Relevance Feedback) — Nhóm 2 (65HTTT)
 - **Thành viên:** Bùi Ngọc Tùng Sơn (`2351160546`)
-- **Nhánh Git:** `feature/feedback-eval`
+- **Nhánh Git:** `son-httt` (v1.0 — đã merge PR #5) → `feat/v2-prf-benchmark` (v2.0 Đợt 2 & 3)
 - **Tệp phụ trách:**
-  - `core/feedback/rocchio.py`
-  - `evaluation/metrics.py`
+  - v1.0: `core/feedback/rocchio.py`, `evaluation/metrics.py`
+  - v2.0 Đợt 2: `core/feedback/rocchio.py` (thêm PRF), `scripts/run_benchmark.py`
+  - v2.0 Đợt 3: `core/feedback/svm_rf.py`, `evaluation/visualize.py`
+  - Kiểm thử: `tests/test_son_rocchio_eval.py`, `tests/test_son_v2.py`
 
 ---
 
 ## 1. Phát biểu bài toán
 
-Trong bài toán CBIR, nếu chỉ trích xuất đặc trưng và so sánh độ tương tự một lần (Vòng 0), kết quả thường gặp **khoảng cách ngữ nghĩa** (*semantic gap*): ảnh có màu sắc hoặc bố cục gần nhau nhưng khác chủ đề người dùng mong muốn.
+Trong bài toán CBIR, nếu chỉ trích xuất đặc trưng và so sánh độ tương tự một lần (Vòng 0), kết quả thường gặp **khoảng cách ngữ nghĩa** (*semantic gap*) và yếu ở các lớp ảnh đa cụm (ví dụ `beaches`, `mountains`, `buildings`).
 
-Phần công việc này giải quyết hai bài toán trực tiếp trên không gian vector đa đặc trưng `2302` chiều đã chuẩn hóa L2:
-1. **Phản hồi tương tác nhiều vòng (Relevance Feedback):** Cập nhật vector truy vấn $\vec{q}_{\text{new}}$ từ tập ảnh người dùng đánh dấu *Phù hợp* ($D_r$) và *Không phù hợp* ($D_{nr}$) để kéo truy vấn về phía nhóm đúng và đẩy xa nhóm sai.
-2. **Đánh giá định lượng & trực quan hóa:** Tính các chỉ số `Precision@K`, `Recall@K`, `AP`, `mAP` dựa trên nhãn ground-truth và vẽ biểu đồ theo dõi xu hướng cải thiện qua từng vòng phản hồi.
+Phần công việc này giải quyết 3 bài toán cốt lõi trên không gian vector đa đặc trưng `2302` chiều:
+1. **Phản hồi tương tác nhiều vòng (Relevance Feedback):** Cài đặt **Rocchio**, **Pseudo-Relevance Feedback (PRF)**, **Alpha-Query Expansion (αQE)** và **Linear SVM Active Learning** để liên tục kéo truy vấn về đúng chủ đề người dùng cần.
+2. **Đánh giá định lượng tự động:** Tính `Precision@K`, `Recall@K`, `AP`, `mAP` và chạy benchmark leave-one-out tự động trên toàn bộ **1.000 ảnh Corel-1K** (10 lớp × 100 ảnh).
+3. **Trực quan hóa chuyên sâu:** Vẽ biểu đồ cột so sánh phương pháp, **PR-Curve** nội suy 11 điểm, **Confusion Matrix Top-K** và **t-SNE 2D** để phân tích rõ độ tách cụm và các cặp lớp hay nhầm.
 
 ---
 
 ## 2. Những gì đã thực hiện
 
-Toàn bộ thuật toán cốt lõi được **tự cài đặt trực tiếp từ công thức toán học** (không gọi hàm thư viện ML/IR có sẵn như `scikit-learn`), tuân thủ đúng chữ ký hàm (Mục 3.4) và mã lỗi chuẩn (`core/errors.py`):
+Toàn bộ thuật toán được **tự cài đặt trực tiếp bằng Python/NumPy** (không phụ thuộc `scikit-learn` hay `umap-learn`), tương thích ngược 100% với chữ ký hàm `v1.0` và hệ thống mã lỗi chuẩn (`core/errors.py`):
 
-### 2.1. Thuật toán Rocchio (`core/feedback/rocchio.py`)
-- Tự cài đặt hàm `rocchio_update(query_vector, relevant_vectors, irrelevant_vectors, alpha=1.0, beta=0.75, gamma=0.15)` cùng các hàm phụ trợ `_validate_vector_list`, `_compute_centroid`, `_l2_normalize_1d`:
-  $$\vec{q}_{\text{new}} = \alpha \vec{q}_{\text{old}} + \frac{\beta}{|D_r|} \sum_{\vec{d}_j \in D_r} \vec{d}_j - \frac{\gamma}{|D_{nr}|} \sum_{\vec{d}_k \in D_{nr}} \vec{d}_k$$
-- Xử lý đầy đủ 3 tình huống phản hồi: có cả $D_r$ và $D_{nr}$, chỉ có $D_r$, hoặc chỉ có $D_{nr}$.
-- Tự chuẩn hóa L2 vector kết quả ($\vec{v} / \sqrt{\sum v_i^2}$) về `float32` để đồng bộ với độ đo Cosine trên `faiss.IndexFlatIP` (BR05, BR06).
-- Kiểm tra ràng buộc đầu vào: danh sách phản hồi rỗng, tham số âm/không hữu hạn, vector chứa `NaN`/`Inf` hoặc lệch số chiều → ném `InvalidFeedbackError` (`ERR_FEEDBACK_INVALID`, BR04).
+### 2.1. `core/feedback/rocchio.py` (Rocchio + PRF)
+- Tự cài đặt `rocchio_update` ($\alpha=1.0, \beta=0.75, \gamma=0.15$) gồm `_validate_vector_list`, `_compute_centroid`, `_l2_normalize_1d`.
+- Bổ sung `pseudo_relevance_feedback(query_vector, candidate_vectors, top_k=5, ...)`: tự động chọn Top-K ứng viên điểm cao nhất làm `Relevant` mà không cần tích tay.
 
-### 2.2. Bộ thước đo đánh giá & biểu đồ (`evaluation/metrics.py`)
-- Tự cài đặt thuần Python 4 chỉ số đánh giá trong đoạn `[0.0, 1.0]`:
-  - `precision_at_k(retrieved_labels, query_label, k)`: tỷ lệ ảnh đúng nhãn trong Top-K.
-  - `recall_at_k(retrieved_labels, query_label, total_relevant, k)`: tỷ lệ ảnh đúng trong Top-K trên tổng số ảnh cùng lớp trong kho.
-  - `average_precision(retrieved_labels, query_label)`: trung bình Precision tại các vị trí xuất hiện ảnh đúng.
-  - `mean_average_precision(all_retrieved_labels, query_labels)`: trung bình AP trên nhiều truy vấn.
-- Kiểm tra dữ liệu đầu vào (`k <= 0`, `total_relevant <= 0`, nhãn rỗng, danh sách kết quả rỗng hoặc lệch độ dài) → ném `EvaluationDataError` (`ERR_EVALUATION_DATA`).
-- Cài đặt `evaluate_feedback_rounds(rounds_metrics)` trả về `matplotlib.figure.Figure` hiển thị trực tiếp trên Streamlit (`st.pyplot`), có đường biểu diễn 3 chỉ số `Precision@K`, `Recall@K`, `mAP` kèm nhãn số liệu trên từng điểm dữ liệu qua các vòng.
+### 2.2. `core/feedback/svm_rf.py` (SVM Active Learning + αQE)
+- `alpha_query_expansion`: mở rộng truy vấn có trọng số lũy thừa $(q^T d_j)_+^\alpha$ giảm nhiễu cho lớp đa cụm.
+- `LinearSVMFeedback`: tự cài đặt **Linear SVM (L2-regularized Hinge Loss)** bằng subgradient descent; hỗ trợ `select_active_samples()` theo **Uncertainty Sampling** (chọn ảnh có biên $|w^T x + b|$ nhỏ nhất sát siêu phẳng phân tách để hỏi người dùng vòng kế tiếp).
+- `svm_active_feedback_update`: API tiện lợi chạy trọn một vòng xếp hạng & gợi ý mẫu.
+
+### 2.3. `evaluation/metrics.py` & `evaluation/visualize.py`
+- `metrics.py`: cài đặt thuần Python `precision_at_k`, `recall_at_k`, `average_precision`, `mean_average_precision` và biểu đồ tiến triển `evaluate_feedback_rounds`.
+- `visualize.py`: cài đặt `compute_precision_recall_curve`, `plot_precision_recall_curve`, `compute_confusion_matrix_topk`, `plot_confusion_matrix_topk`, `compute_pca_2d`, `compute_tsne_2d` (t-SNE 2D thuần NumPy theo van der Maaten & Hinton 2008) và `plot_embedding_2d`.
+
+### 2.4. `scripts/run_benchmark.py`
+- Quét toàn bộ Corel-1K (`1.000` ảnh), chạy leave-one-out so sánh: `HSV Only`, `LBP Only`, `HOG Only`, `Early Fusion`, `Late Fusion`, `Early + PRF`, `Early + Rocchio (R1/R2)`, `Early + SVM RF (R1)` (tự động nạp thêm `CLIP` nếu tồn tại `data/index/cbir_clip.faiss`).
+- Xuất CSV (`benchmark_summary.csv`, `benchmark_per_class.csv`) và 4 biểu đồ PNG tại `data/benchmark/`.
 
 ---
 
 ## 3. Kết quả thu được
 
-### 3.1. Kiểm thử đơn vị và tích hợp giao diện
-Chạy trong môi trường ảo `venv` (Python 3.11.9):
-
+### 3.1. Kiểm thử tự động
 ```powershell
-.\venv\Scripts\python.exe -m unittest tests/test_son_rocchio_eval.py -v
-.\venv\Scripts\python.exe -m unittest tests/test_ui_ac03.py -v
+.\venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+- **75/75 test PASS** trong `9.998s` (toàn bộ 62 test `v1.0` của cả 5 thành viên + 13 test mới `v2.0` trong `tests/test_son_v2.py`).
+- Lập chỉ mục FAISS offline trên toàn bộ **1.000/1.000 ảnh Corel-1K** (`skipped: 0`).
 
-| Bộ kiểm thử | Số test case | Kết quả | Thời gian |
-| :--- | :---: | :---: | :---: |
-| `tests/test_son_rocchio_eval.py` (Rocchio, Metrics, Biểu đồ, Ngoại lệ) | 19 | **19/19 Pass** | 0.23s |
-| `tests/test_ui_ac03.py` (Tích hợp UI Streamlit & BR04/AC03) | 2 | **2/2 Pass** | 6.77s |
+### 3.2. Benchmark thực tế trên Corel-1K (1.000 ảnh, 10 lớp, leave-one-out, Top-10)
+Trọng số đa đặc trưng mặc định: `(HSV=0.4, LBP=0.3, HOG=0.3)`.
 
-### 3.2. Kiểm chứng định lượng & hiệu năng (NFR01)
-Thử nghiệm mô phỏng kho `1.000` vector `2302` chiều (10 lớp × 100 ảnh, tương ứng quy mô tập **Corel-1K**) trên `faiss.IndexFlatIP`, chạy 50 truy vấn qua 3 vòng phản hồi (`Top-10`, $\alpha=1.0, \beta=0.75, \gamma=0.15$):
+| Phương pháp | Precision@10 | Recall@10 | mAP | Thời gian TB/truy vấn |
+| :--- | :---: | :---: | :---: | :---: |
+| `HOG Only` (1764d) | 33.42% | 3.38% | 22.68% | 0.02 ms |
+| `LBP Only` (26d) | 50.41% | 5.09% | 34.25% | 0.00 ms |
+| `HSV Only` (512d) | 62.75% | 6.34% | 44.75% | 0.01 ms |
+| `Early Fusion` (2302d) | 66.60% | 6.73% | 47.90% | 0.02 ms |
+| `Late Fusion` (0.4/0.3/0.3) | 66.60% | 6.73% | 47.90% | 0.01 ms |
+| `Early + PRF (Top-5)` | 66.51% | 6.72% | **48.71%** | 1.12 ms |
+| `Early + Rocchio (R1)` | 75.62% | 7.64% | 52.92% | 1.11 ms |
+| `Early + SVM RF (R1)` | **76.75%** | **7.75%** | **53.00%** | 10.09 ms |
+| `Early + Rocchio (R2)` | **80.39%** | **8.12%** | **55.30%** | 1.58 ms |
 
-| Vòng phản hồi | Precision@10 | Recall@10 | mAP |
-| :--- | :---: | :---: | :---: |
-| **Vòng 0** (Truy vấn gốc) | 18.80% | 1.88% | 80.63% |
-| **Vòng 1** (Sau Rocchio lần 1) | 24.80% | 2.48% | 89.88% |
-| **Vòng 2** (Sau Rocchio lần 2) | **28.80%** | **2.88%** | **94.04%** |
+> *Ghi chú:* `Early Fusion` và `Late Fusion` cho cùng kết quả khi các vector nhánh đều chuẩn hóa L2 và ghép bằng trọng số $\sqrt{w_i}$ (tích vô hướng vector ghép bằng đúng tổng có trọng số các cosine từng nhánh). Sau 2 vòng phản hồi Rocchio, `Precision@10` tăng từ **66.60% → 80.39% (+13.79%)** và `mAP` tăng từ **47.90% → 55.30% (+7.40%)**. Ở vòng 1, **Linear SVM RF** đạt `76.75%` vượt Rocchio R1 (`75.62%`). Toàn bộ thời gian xử lý đều **< 11 ms**, đạt xa ngưỡng **NFR01 (< 500 ms)**.
 
-- **Tốc độ xử lý `rocchio_update`:** trung bình **`0.11 ms`**, tối đa **`0.36 ms`** — đạt xa yêu cầu phi chức năng **NFR01 (< 500 ms)**.
-- **Dữ liệu kiểm thử Corel-1K:** đã giải nén đủ 10 lớp (`1.000` ảnh) vào `data/full_dataset/<ten_lop>/` để sẵn sàng chạy đánh giá thực tế sau khi các module trích xuất đặc trưng của nhóm hoàn thiện.
+### 3.3. Nhận xét từ Confusion Matrix & t-SNE 2D
+- Các lớp tách cụm rất rõ trên t-SNE 2D và đạt độ chính xác Top-10 cao: `dinosaurs` (**0.98**), `horses` (**0.96**), `flowers` (**0.86**), `africans` (**0.75**), `food` (**0.69**), `elephants` (**0.66**).
+- Các lớp bị chồng lấn nền trời/đất/cảnh quan: `beaches` (**0.37** — nhầm sang `mountains` `0.19`, `buildings` `0.15`) và `mountains` (**0.40** — nhầm sang `beaches` `0.18`, `buildings` `0.16`).
+- Biểu đồ đã xuất tại `data/benchmark/`: `benchmark_comparison.png`, `pr_curve.png`, `confusion_matrix_topk.png`, `tsne_corel1k.png`.
