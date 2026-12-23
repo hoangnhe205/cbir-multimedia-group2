@@ -104,10 +104,67 @@ def validate_image_file(
     return True
 
 
+def letterbox_resize(
+    image: np.ndarray,
+    size: Tuple[int, int] = IMAGE_SIZE,
+    pad_color: Tuple[int, int, int] = (0, 0, 0),
+) -> np.ndarray:
+    """Co giãn ảnh giữ nguyên tỷ lệ khung hình và thêm viền đệm (letterbox) về kích thước đích.
+
+    Args:
+        image: Mảng ảnh 3 kênh đầu vào `(H, W, 3)`, kiểu `uint8`.
+        size: Kích thước đích `(width, height)`, mặc định `(256, 256)`.
+        pad_color: Màu viền đệm 3 kênh `(c0, c1, c2)`, mặc định `(0, 0, 0)`.
+
+    Returns:
+        Mảng ảnh 3 kênh kiểu `np.ndarray` (`np.uint8`), shape `(size[1], size[0], 3)`.
+
+    Raises:
+        InvalidImageError: Nếu mảng ảnh đầu vào không đúng dạng `(H, W, 3)` hoặc rỗng.
+        ValueError: Nếu `size` hoặc `pad_color` không hợp lệ.
+    """
+    if (
+        image is None
+        or not isinstance(image, np.ndarray)
+        or image.ndim != 3
+        or image.shape[2] != 3
+        or image.shape[0] <= 0
+        or image.shape[1] <= 0
+    ):
+        raise InvalidImageError("Ảnh đầu vào cho letterbox_resize phải là mảng (H, W, 3) khác rỗng.")
+
+    if len(size) != 2 or int(size[0]) <= 0 or int(size[1]) <= 0:
+        raise ValueError("Tham số size phải là tuple (width, height) gồm 2 số nguyên dương.")
+
+    if len(pad_color) != 3:
+        raise ValueError("Tham số pad_color phải gồm đúng 3 giá trị màu (R, G, B).")
+
+    target_w, target_h = int(size[0]), int(size[1])
+    orig_h, orig_w = int(image.shape[0]), int(image.shape[1])
+
+    scale = min(target_w / orig_w, target_h / orig_h)
+    new_w = max(1, min(target_w, int(round(orig_w * scale))))
+    new_h = max(1, min(target_h, int(round(orig_h * scale))))
+
+    img_u8 = image if image.dtype == np.uint8 else np.clip(image, 0, 255).astype(np.uint8)
+    resized = np.asarray(
+        Image.fromarray(img_u8).resize((new_w, new_h), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+
+    canvas = np.empty((target_h, target_w, 3), dtype=np.uint8)
+    canvas[:, :] = np.asarray(pad_color, dtype=np.uint8)
+    pad_top = (target_h - new_h) // 2
+    pad_left = (target_w - new_w) // 2
+    canvas[pad_top : pad_top + new_h, pad_left : pad_left + new_w] = resized
+    return canvas
+
+
 def load_and_preprocess_image(
     source: Union[str, Path, bytes, BinaryIO],
     target_size: Tuple[int, int] = IMAGE_SIZE,
     filename: Optional[str] = None,
+    mode: str = "stretch",
 ) -> np.ndarray:
     """Đọc ảnh từ đường dẫn hoặc luồng byte, chuyển sang hệ màu RGB và resize về 256x256.
 
@@ -115,21 +172,35 @@ def load_and_preprocess_image(
         source: Đường dẫn file ảnh, bytes, hoặc file-like object từ Streamlit.
         target_size: Kích thước ảnh đầu ra (width, height), mặc định (256, 256).
         filename: Tên file tùy chọn phục vụ kiểm tra định dạng.
+        mode: Chế độ co giãn ảnh: `'stretch'` (mặc định v1.0) hoặc `'letterbox'` (giữ tỷ lệ + đệm viền đen).
 
     Returns:
         Mảng ảnh RGB kiểu `np.ndarray` có shape `(target_size[1], target_size[0], 3)`
         và dtype `np.uint8`.
 
     Raises:
+        ValueError: Nếu `mode` không thuộc `('stretch', 'letterbox')`.
         InvalidImageError: Nếu ảnh lỗi hoặc sai định dạng.
         ImageSizeLimitError: Nếu dung lượng ảnh vượt giới hạn 10MB.
     """
+    if mode not in ("stretch", "letterbox"):
+        raise ValueError(
+            f"Chế độ resize '{mode}' không hợp lệ. Chỉ hỗ trợ 'stretch' hoặc 'letterbox'."
+        )
+
     validate_image_file(source, filename=filename)
     data, _ = _read_source_bytes(source, filename=filename)
 
     try:
         with Image.open(io.BytesIO(data)) as img:
-            rgb_img = img.convert("RGB").resize(target_size, Image.Resampling.BILINEAR)
+            rgb_pil = img.convert("RGB")
+            if mode == "letterbox":
+                return letterbox_resize(
+                    np.asarray(rgb_pil, dtype=np.uint8),
+                    size=target_size,
+                    pad_color=(0, 0, 0),
+                )
+            rgb_img = rgb_pil.resize(target_size, Image.Resampling.BILINEAR)
             return np.asarray(rgb_img, dtype=np.uint8)
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise InvalidImageError("Không thể đọc và tiền xử lý ảnh đầu vào.") from exc
